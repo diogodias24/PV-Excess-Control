@@ -1,14 +1,14 @@
 """every start path enforces the start gates; shed-OFF is not held below the start SoC.
 
-Live 2026-11-23 09:52:26Z: the K10 dropped out for 48 s, so the cycle saw battery SoC None
-and excess None. The pool pump (start gate SoC >= 95 %, battery at 42 %) was started by
-PREEMPT with nothing to shed, then held on by switch_interval for 16 min on the battery.
+The case behind it: the battery inverter drops out for a minute, so a cycle sees battery SoC
+None and excess None. The pool pump (start gate SoC >= 95 %, battery at 42 %) was started by
+PREEMPT with nothing to shed, then held on by switch_interval on the battery.
 
 D1 PREEMPT: needs a real shed, re-checks the candidate's start gates, uses ALLOCATE's budget.
 D2 SoC start gate fails closed when a SoC sensor is configured but unavailable.
 D3 no start in a cycle without a current excess reading.
-D4 shed-OFF bypasses switch_interval on sustained import (appliance's own window) and when
-   the battery is below the appliance's own start SoC.
+D4 shed-OFF bypasses switch_interval on sustained import (every recent reading) and when
+   the battery is clearly below the appliance's own start SoC.
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _history(values: list[float | None], soc: float | None = None) -> list[Power
 
 
 def _pool(**kw):
-    """The live Pool Pump: priority 500, 1000 W, start gate 95 %, own 120 s window."""
+    """A pool pump: priority 500, 1000 W, start gate 95 %, own 120 s window."""
     gate = kw.pop("min_battery_soc_start", 95.0)
     window = kw.pop("averaging_window", 120)
     app = _make_appliance(
@@ -73,7 +73,7 @@ def _run(opt, current, history, apps, states, **kw):
     return {d.appliance_id: d for d in result.decisions}
 
 
-# 56 sunny samples then the live 09:49-09:51 rows: global mean ~1440 W, the pump's
+# 56 sunny samples then a dip: global mean ~1440 W, the pump's
 # own window (4 entries) only sees the dip.
 _SUNNY_THEN_DIP = [1500.0] * 56 + [-150.0, 400.0, 640.0]
 
@@ -101,8 +101,8 @@ class TestPreemptNeedsARealShed:
         assert d["pool"].action == Action.IDLE
         assert d["pool"].reason == "Waiting for battery SoC 42% >= 95%"
 
-    def test_live_0952_cycle_soc_and_excess_unavailable_does_not_start(self):
-        """The 09:52:26 cycle: SoC None (sensor configured), excess None, history good."""
+    def test_soc_and_excess_unavailable_does_not_start(self):
+        """SoC None (sensor configured), excess None, history good."""
         opt = _optimizer_for_tests(min_good_samples=3)
         current = _ps(None, soc=None)
         d = _run(opt, current, _history(_SUNNY_THEN_DIP, soc=42.0) + [current],
@@ -364,84 +364,89 @@ class TestNoStartWithoutCurrentExcess:
 # D4: shed-OFF cooldown bypasses
 # ---------------------------------------------------------------------------
 
-# Live excess rows 09:30:16-10:07:26 (sensor.pv_excess_control_excess_power),
-# the 09:52:26 cycle had no reading.
-LIVE_EXCESS = [
+# One reading a minute: a cloudy morning, one missing reading, then steady import.
+CLOUDY_THEN_IMPORT = [
     1230.0, 1360.0, 1580.0, 1320.0, 780.0, 510.0, 1230.0, 1310.0, 1490.0, 940.0, 840.0,
     880.0, 1410.0, 1350.0, 1740.0, 1920.0, 1540.0, 1510.0, 1520.0, -150.0, 400.0, 640.0,
     None, -250.0, 430.0, 1000.0, 740.0, -2570.0, -3560.0, -3570.0, -4320.0, -4160.0,
     -4400.0, -3880.0, -1850.0, -3000.0, -3520.0, -2980.0,
 ]
-_IDX_0957 = LIVE_EXCESS.index(-2570.0)
+_FIRST_DEEP_IMPORT = CLOUDY_THEN_IMPORT.index(-2570.0)
 
 
 def _shed_cycle(upto: int, soc: float | None, app=None, pre: float = 1300.0):
-    """Run the cycle whose current sample is LIVE_EXCESS[upto]; 60-entry history like live."""
-    window = [v for v in LIVE_EXCESS[: upto + 1]]
+    """Run the cycle whose current sample is CLOUDY_THEN_IMPORT[upto]; 60-entry history."""
+    window = [v for v in CLOUDY_THEN_IMPORT[: upto + 1]]
     history = _history([pre] * (60 - len(window)) + window, soc=soc)[-60:]
     opt = _optimizer_for_tests(min_good_samples=3, off_threshold=-50)
     app = app or _pool()
     state = _make_state(id=app.id, is_on=True, current_power=1100.0)
-    return _run(opt, history[-1], history, [app], [state])[app.id]
+    return _run(opt, history[-1], history, [app], [state], controller_interval=60)[app.id]
 
 
 class TestSustainedImportBypass:
     def test_global_hour_average_stays_positive(self):
-        """Why it never fired live: the 60-sample (60 min at 60 s) mean is still > -200 W at 10:07."""
-        hist = [1300.0] * (60 - len(LIVE_EXCESS)) + LIVE_EXCESS
+        """Why the global average is not enough: the 60-sample mean is still > -200 W at the end."""
+        hist = [1300.0] * (60 - len(CLOUDY_THEN_IMPORT)) + CLOUDY_THEN_IMPORT
         good = [v for v in hist if v is not None]
         assert sum(good) / len(good) > -200.0
 
     def test_first_import_sample_is_transient(self):
-        d = _shed_cycle(_IDX_0957, soc=96.0)
+        d = _shed_cycle(_FIRST_DEEP_IMPORT, soc=96.0)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is False
 
     def test_sustained_import_over_own_window_bypasses(self):
-        """09:58:26: the pump's own window (4 entries) averages -1098 W -> immediate OFF."""
-        d = _shed_cycle(_IDX_0957 + 1, soc=96.0)
+        """The fifth import reading in a row (5 min at 60 s): immediate OFF."""
+        d = _shed_cycle(_FIRST_DEEP_IMPORT + 4, soc=96.0)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is True
 
-    @pytest.mark.parametrize("offset", range(1, 11))
+    @pytest.mark.parametrize("offset", range(1, 4))
+    def test_shorter_import_keeps_hold(self, offset):
+        d = _shed_cycle(_FIRST_DEEP_IMPORT + offset, soc=96.0)
+        assert d.action == Action.OFF
+        assert d.bypasses_cooldown is False
+
+    @pytest.mark.parametrize("offset", range(4, 11))
     def test_every_later_import_cycle_bypasses(self, offset):
-        d = _shed_cycle(_IDX_0957 + offset, soc=96.0)
+        d = _shed_cycle(_FIRST_DEEP_IMPORT + offset, soc=96.0)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is True
 
     def test_appliance_without_window_uses_short_default_window(self):
         app = _pool(averaging_window=None, min_battery_soc_start=None)
-        d = _shed_cycle(_IDX_0957 + 1, soc=96.0, app=app)
+        d = _shed_cycle(_FIRST_DEEP_IMPORT + 4, soc=96.0, app=app)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is True
 
 
 class TestBelowStartSocBypass:
     def test_running_below_own_start_soc_shed_bypasses(self):
-        """09:53:26 numbers: instant -250 W, SoC 43 < 95 -> shed-OFF is not held."""
-        d = _shed_cycle(LIVE_EXCESS.index(-250.0), soc=43.0)
+        """Instant -250 W, SoC 43 < 95 -> shed-OFF is not held."""
+        d = _shed_cycle(CLOUDY_THEN_IMPORT.index(-250.0), soc=43.0)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is True
 
     def test_at_or_above_start_soc_keeps_hold(self):
-        d = _shed_cycle(LIVE_EXCESS.index(-250.0), soc=95.0)
+        d = _shed_cycle(CLOUDY_THEN_IMPORT.index(-250.0), soc=95.0)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is False
 
     def test_soc_unknown_keeps_hold(self):
-        d = _shed_cycle(LIVE_EXCESS.index(-250.0), soc=None)
+        d = _shed_cycle(CLOUDY_THEN_IMPORT.index(-250.0), soc=None)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is False
 
     def test_appliance_without_start_gate_unchanged(self):
         app = _make_appliance(id="ev", name="EV", priority=500, nominal_power=1000.0)
-        d = _shed_cycle(LIVE_EXCESS.index(-250.0), soc=10.0, app=app)
+        d = _shed_cycle(CLOUDY_THEN_IMPORT.index(-250.0), soc=10.0, app=app)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is False
 
     def test_no_deficit_no_shed(self):
         """The bypass only acts on a real deficit: positive excess keeps the pump on."""
-        d = _shed_cycle(LIVE_EXCESS.index(430.0), soc=43.0)
+        d = _shed_cycle(CLOUDY_THEN_IMPORT.index(430.0), soc=43.0)
         assert d.action == Action.ON
 
     def test_no_flapping_after_below_soc_shed(self):
@@ -503,7 +508,7 @@ class TestCoordinatorCooldownBypass:
 
     @pytest.mark.asyncio
     async def test_full_cycle_sustained_import_turns_off_inside_interval(self):
-        """Pump on for 6 min, live 09:58 numbers: the cycle itself issues turn_off."""
+        """Pump on for 6 min, fifth import reading: the cycle itself issues turn_off."""
         states = {
             "switch.pool_pump": MockState("on"),
             "sensor.pv_power": MockState("1000"),
@@ -512,9 +517,10 @@ class TestCoordinatorCooldownBypass:
             "sensor.battery_soc": MockState("96"),
         }
         coord = _pool_coordinator(states, {"battery_soc": "sensor.battery_soc"})
+        coord.update_interval = timedelta(seconds=60)
         coord.optimizer = _optimizer_for_tests(min_good_samples=3, off_threshold=-50)
         coord._last_state_change["pool"] = datetime.now() - timedelta(seconds=360)
-        hist = [1300.0] * 40 + [-250.0, 430.0, 1000.0, 740.0, -2570.0]
+        hist = [1300.0] * 40 + [-250.0, 430.0, 1000.0, 740.0, -2570.0, -3560.0, -3570.0, -4320.0]
         coord.power_history = _history(hist, soc=96.0)
         await coord._async_update_data()
         offs = [c for c in coord.hass.services.calls if c[1] == "turn_off"]

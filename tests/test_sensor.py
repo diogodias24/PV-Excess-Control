@@ -139,7 +139,8 @@ class TestSensorSetup:
     """Tests for async_setup_entry."""
 
     @pytest.mark.asyncio
-    async def test_setup_creates_system_sensors(self):
+    @pytest.mark.parametrize("calendar", ["calendar.trips", None])
+    async def test_setup_creates_system_sensors(self, calendar):
         """async_setup_entry creates system-level sensors (no subentries)."""
         coordinator = _make_coordinator()
 
@@ -148,6 +149,7 @@ class TestSensorSetup:
 
         config_entry = MagicMock()
         config_entry.entry_id = "test_entry_123"
+        config_entry.data = {"trip_calendar_entity": calendar}
         config_entry.subentries = {}
 
         added_entities = []
@@ -157,8 +159,8 @@ class TestSensorSetup:
 
         await async_setup_entry(hass, config_entry, capture)
 
-        # System sensors: excess_power, plan_confidence, plus the 3 trip planner sensors
-        assert len(added_entities) == 5
+        # System sensors: excess_power, plan_confidence, plus 3 trip planner sensors with a calendar
+        assert len(added_entities) == (5 if calendar else 2)
         names = [e._attr_name for e in added_entities]
         assert "Excess Power" in names
         assert "Plan Confidence" in names

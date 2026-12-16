@@ -99,7 +99,7 @@ E_PLACES = "input_text.trip_planner_places"
 E_GEO = ("input_text.trip_planner_geo_1", "input_text.trip_planner_geo_2", "input_text.trip_planner_geo_3")
 E_HORIZON = "input_number.trip_planner_horizon_min_days"
 E_NIGHT_CAP = "input_number.trip_planner_night_cap_pct"
-NIGHT_CAP_DEFAULT = 80.0  # the owner's rule (29 Nov 2026): also before the helper exists
+NIGHT_CAP_DEFAULT = 80.0  # also before the helper exists
 NIGHT_CAP_RANGE = (50.0, 90.0)
 E_WEATHER_ON = "input_boolean.trip_planner_weather"
 E_WEATHER_WARNING = "sensor.weather_warning_level"
@@ -215,7 +215,7 @@ class TripCoordinator(DataUpdateCoordinator[TripSnapshot]):
         return value
 
     def _night_cap(self, warnings: list[str]) -> float:
-        """The owner's night ceiling; 80 when the helper is missing, unknown or outside 50..90."""
+        """The night ceiling; 80 when the helper is missing, unknown or outside 50..90."""
         value = self._num(E_NIGHT_CAP)
         if value is None:
             warnings.append(f"{E_NIGHT_CAP} unavailable: default {NIGHT_CAP_DEFAULT:g} used.")
@@ -240,9 +240,9 @@ class TripCoordinator(DataUpdateCoordinator[TripSnapshot]):
     async def _async_load_legs(self) -> dict[str, list[float]]:
         if self._legs is None:
             stored = await self._store.async_load()
-            legs = stored.get("legs", {}) if isinstance(stored, dict) else {}
+            legs = stored.get("legs") if isinstance(stored, dict) else None
             self._legs = {
-                k: [float(v[0]), float(v[1])] for k, v in legs.items()
+                k: [float(v[0]), float(v[1])] for k, v in (legs.items() if isinstance(legs, dict) else ())
                 if isinstance(v, list) and len(v) == 2 and to_float(v[0]) is not None and to_float(v[1]) is not None
             }
         return self._legs

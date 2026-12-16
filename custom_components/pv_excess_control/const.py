@@ -27,10 +27,17 @@ DEFAULT_NOT_DRAWING_THRESHOLD_W = 50.0
 # Stops a grid-importing charge promptly without trading away flap protection. Using the
 # averaged excess (not instantaneous) means a transient cloud dip does not trigger it.
 SHED_COOLDOWN_BYPASS_IMPORT_W = 200.0  # W of sustained import before a shed-OFF acts immediately
-# "Sustained" is judged over the appliance's own averaging_window, or over this window
-# (seconds, same entry conversion as averaging_window) when it has none. The global
-# average spans the whole history (60 cycles), far too long to notice import in time.
-SHED_COOLDOWN_BYPASS_WINDOW_S = 120
+# It also bypasses it when EVERY reading of this window (seconds, at least two readings)
+# shows that much import: the global average (MAX_HISTORY_SIZE cycles) notices it too late.
+# Five minutes: at two, broken clouds switched appliances off after runs of 2 minutes.
+SHED_COOLDOWN_BYPASS_WINDOW_S = 300
+# ...or when the battery is this many percent below the appliance's min_battery_soc_start.
+SHED_COOLDOWN_BYPASS_SOC_MARGIN = 2.0
+
+# Power history entries the global average uses (~30 min at 30 s intervals). The history
+# itself is longer when a short interval needs more entries for MAX_AVERAGING_WINDOW_S.
+MAX_HISTORY_SIZE = 60
+MAX_AVERAGING_WINDOW_S = 1800  # upper limit of the averaging_window field
 
 # Limits
 MIN_PRIORITY = 1

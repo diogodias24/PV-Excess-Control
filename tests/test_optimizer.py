@@ -3823,7 +3823,7 @@ class TestHelperOnlyMode:
         forcing OFF -> helper sees dependent OFF in decisions -> helper OFF."""
         from datetime import time as dtime
         from dataclasses import replace
-        optimizer = _optimizer_for_tests(min_good_samples=3)
+        optimizer = _optimizer_for_tests(min_good_samples=3, now_provider=lambda tz=None: datetime(2026, 1, 8, 12, 0))
         helper = _make_appliance(id="helper", priority=500, helper_only=True, nominal_power=200.0)
         dependent = _make_appliance(id="dep", priority=400, requires_appliance="helper", nominal_power=1500.0)
         # Restrict dependent to a time window that excludes the test fixture time (12:00 UTC)
@@ -4006,7 +4006,7 @@ class TestHelperOnlyMode:
         """Dep safety rule forces OFF → helper mirrors OFF (OFF is authoritative)."""
         from datetime import time as dtime
         from dataclasses import replace
-        optimizer = _optimizer_for_tests()
+        optimizer = _optimizer_for_tests(now_provider=lambda tz=None: datetime(2026, 1, 8, 12, 0))
         helper = _make_appliance(id="helper", priority=500, helper_only=True, nominal_power=200.0)
         dependent = _make_appliance(id="dep", priority=400, requires_appliance="helper", nominal_power=1500.0)
         # Restrict dependent to a time window that excludes the test fixture time (12:00 UTC)

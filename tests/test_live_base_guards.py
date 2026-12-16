@@ -1,11 +1,9 @@
-"""Regression guards for the fixes that are live on the owner's HA (live base 0.3.0).
-
-The trip-planner payload must carry these byte for byte:
+"""Regression guards for fixes made in fork version 0.3.0:
 - a stopped dynamic-current appliance needs the instant AND the averaged
   excess to clear the minimum before it starts, and shed never starts it.
 - the battery discharge write is clamped into the entity's own range.
 - ``helpers.clamp_to_entity_range``.
-If any of these is reverted (for example by building on a stale base), a test here fails.
+If any of these is reverted, a test here fails.
 """
 from __future__ import annotations
 
@@ -191,11 +189,10 @@ class TestDynamicCurrentStartGate:
         assert decision.action == Action.SET_CURRENT
         assert decision.target_current is not None and decision.target_current >= 6.0
 
-    def test_instant_clears_minimum_but_not_the_averaged_start_current_is_cancelled_by_shed(self):
+    def test_starts_at_the_current_the_lower_view_supports(self):
         decision = _run(instant=1500.0, averaged=2300.0)
-        assert decision.action == Action.IDLE
-        assert decision.target_current is None
-        assert decision.reason.startswith("Shed: start cancelled")
+        assert decision.action == Action.SET_CURRENT
+        assert decision.target_current == pytest.approx(6.5)
 
     def test_neither_view_clears_the_minimum_is_plain_insufficient(self):
         decision = _run(instant=200.0, averaged=300.0)

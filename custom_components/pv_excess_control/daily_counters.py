@@ -12,8 +12,15 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
+from .const import DOMAIN
+
 STORAGE_VERSION = 1
 SECONDS_PER_DAY = 86400.0
+
+
+def storage_key(entry_id: str) -> str:
+    """Name of the .storage file of a config entry."""
+    return f"{DOMAIN}.{entry_id}.daily_counters"
 
 
 @dataclass(frozen=True)

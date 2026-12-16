@@ -7,6 +7,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.storage import Store
 
 from .const import (
     CONF_BATTERY_ASSIST_APPLIANCES,
@@ -17,7 +18,8 @@ from .const import (
     TRIP_COMPUTE_MINUTE,
 )
 from .coordinator import PvExcessCoordinator
-from .trip_coordinator import TripCoordinator
+from .daily_counters import STORAGE_VERSION, storage_key
+from .trip_coordinator import STORE_KEY, STORE_VERSION, TripCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,6 +69,11 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
             # Update the snapshot so future comparisons are correct
             domain_data[snapshot_key] = new_data
             domain_data[subentry_count_key] = new_subentry_count
+            # An appliance form or number entity may have changed a subentry
+            coordinator = domain_data.get(entry.entry_id)
+            if coordinator is not None:
+                coordinator.seed_runtime_settings()
+                coordinator.async_update_listeners()
             return
 
     _LOGGER.info("Config entry updated (structural change), reloading integration")
@@ -156,3 +163,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(f"{entry.entry_id}_subentry_count", None)
 
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the stored files of a removed config entry."""
+    await Store(hass, STORAGE_VERSION, storage_key(entry.entry_id)).async_remove()
+    await Store(hass, STORE_VERSION, f"{STORE_KEY}.{entry.entry_id}").async_remove()

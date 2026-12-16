@@ -8,7 +8,7 @@ credit or any ``per_day`` number.
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 
 import pytest
 
@@ -126,62 +126,57 @@ def test_no_night_mode_has_no_estimate():
     assert (result.estimate_pct, result.car_limit_pct, result.warnings) == (None, None, ())
 
 
-# ----------------------------------------------------------------------------------- the two observed nights
+# ----------------------------------------------------------------------------------- two whole nights
 
-THU26, FRI27, SAT28 = date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 28)
-# The night cap at the solar limit keeps the 0.4.5/0.4.6 numbers; the 80 cap is not covered here.
-NIGHT_BASE = dict(battery_kwh=82.0, wh_per_km=166.0, min_target_pct=40.0, surplus_margin_pct=25.0,
-                  solar_limit_pct=98.0, night_cap_pct=98.0, charge_kw=4.2)
+THU, FRI, SAT = date(2026, 1, 8), date(2026, 1, 9), date(2026, 1, 10)
+# The night cap at the solar limit leaves the cap out of these two; the 80 cap is not covered here.
+NIGHT_BASE = dict(battery_kwh=75.0, wh_per_km=160.0, min_target_pct=40.0, surplus_margin_pct=25.0,
+                  solar_limit_pct=98.0, night_cap_pct=98.0, charge_kw=4.0)
 
 
-def night_26_27(**kw):
-    """Plan of 26 Nov 20:55: start 45%, 82 km tomorrow (away 08:00-18:00), no credit, learned night gain 42.9."""
-    friday = Day(FRI27, (Trip(82.0, datetime.combine(FRI27, time(8)), datetime.combine(FRI27, time(18))),),
+def night_short(**kw):
+    """Thursday 20:55: start 40%, 90 km tomorrow (away 08:00-18:00), no credit, night gain 45: not enough for 90%."""
+    friday = Day(FRI, (Trip(90.0, datetime.combine(FRI, time(8)), datetime.combine(FRI, time(18))),),
                  flat(0.2, 10, 16))
-    return plan([friday], 45.0, Params(today=THU26, night_gain_pct=42.9, **{**NIGHT_BASE, **kw}))
+    return plan([friday], 40.0, Params(today=THU, night_gain_pct=45.0, **{**NIGHT_BASE, **kw}))
 
 
-def night_27_28(**kw):
-    """Plan of 27 Nov 20:55: start 56%, no trips, no credit, learned night gain 43.0."""
-    return plan([Day(SAT28, (), [0.0] * 24)], 56.0, Params(today=FRI27, night_gain_pct=43.0, **{**NIGHT_BASE, **kw}))
+def night_enough(**kw):
+    """Friday 20:55: start 55%, no trips, no credit, night gain 45: 90% is reached before the night ends."""
+    return plan([Day(SAT, (), [0.0] * 24)], 55.0, Params(today=FRI, night_gain_pct=45.0, **{**NIGHT_BASE, **kw}))
 
 
-# 0.4.5 output (c76698c) for the same inputs: every number must stay byte-identical.
-ROWS_26_27_045 = (
-    {'date': '2026-11-27', 'weekday': 'Fri', 'grid_kwh': 35.178, 'grid_start': '2026-11-26T22:00',
-     'grid_end': '2026-11-27T08:00', 'grid_to_pct': 87.9, 'solar_kwh': 0.0, 'solar_start': None, 'solar_end': None,
-     'solar_to_pct': 87.9, 'trips_km': 82.0, 'trips_kwh': 13.612, 'soc_morning': 45.0,
-     'soc_evening': 71.30000000000001, 'forecast_kwh': 1.4000000000000001, 'home_hours': 14.0, 'note': 'away_all_day',
-     'condition': '', 'car_home': False},
-    {'date': '2026-11-28', 'weekday': 'Sat', 'grid_kwh': 0.0, 'grid_start': None, 'grid_end': None,
-     'grid_to_pct': 71.30000000000001, 'solar_kwh': 0.0, 'solar_start': None, 'solar_end': None,
-     'solar_to_pct': 71.30000000000001, 'trips_km': 0.0, 'trips_kwh': 0.0, 'soc_morning': 71.30000000000001,
-     'soc_evening': 71.30000000000001, 'forecast_kwh': None, 'home_hours': 24.0, 'note': 'no_forecast',
-     'condition': '', 'car_home': True},
-    {'date': '2026-11-29', 'weekday': 'Sun', 'grid_kwh': 0.0, 'grid_start': None, 'grid_end': None,
-     'grid_to_pct': 71.30000000000001, 'solar_kwh': 0.0, 'solar_start': None, 'solar_end': None,
-     'solar_to_pct': 71.30000000000001, 'trips_km': 0.0, 'trips_kwh': 0.0, 'soc_morning': 71.30000000000001,
-     'soc_evening': 71.30000000000001, 'forecast_kwh': None, 'home_hours': 24.0, 'note': 'no_forecast',
-     'condition': '', 'car_home': True},
+# Worked out by hand: 45% of 75 kWh = 33.75 kWh, 90 km = 14.4 kWh = 19.2%, 35% takes 7 h 46 min 40 s.
+def _idle_day(day_iso, weekday, soc):
+    return {'date': day_iso, 'weekday': weekday, 'grid_kwh': 0.0, 'grid_start': None, 'grid_end': None,
+            'grid_to_pct': soc, 'solar_kwh': 0.0, 'solar_start': None, 'solar_end': None, 'solar_to_pct': soc,
+            'trips_km': 0.0, 'trips_kwh': 0.0, 'soc_morning': soc, 'soc_evening': soc, 'forecast_kwh': None,
+            'home_hours': 24.0, 'note': 'no_forecast', 'condition': '', 'car_home': True}
+
+
+ROWS_SHORT = (
+    {'date': '2026-01-09', 'weekday': 'Fri', 'grid_kwh': 33.75, 'grid_start': '2026-01-08T22:00',
+     'grid_end': '2026-01-09T08:00', 'grid_to_pct': 85.0, 'solar_kwh': 0.0, 'solar_start': None, 'solar_end': None,
+     'solar_to_pct': 85.0, 'trips_km': 90.0, 'trips_kwh': 14.4, 'soc_morning': 40.0, 'soc_evening': 65.8,
+     'forecast_kwh': 1.4, 'home_hours': 14.0, 'note': 'away_all_day', 'condition': '', 'car_home': False},
+    _idle_day('2026-01-10', 'Sat', 65.8),
+    _idle_day('2026-01-11', 'Sun', 65.8),
 )
-ROWS_27_28_045 = (
-    {'date': '2026-11-28', 'weekday': 'Sat', 'grid_kwh': 27.880000000000003, 'grid_start': '2026-11-27T22:00',
-     'grid_end': '2026-11-28T05:54', 'grid_to_pct': 90.0, 'solar_kwh': 0.0, 'solar_start': None, 'solar_end': None,
-     'solar_to_pct': 90.0, 'trips_km': 0.0, 'trips_kwh': 0.0, 'soc_morning': 56.0, 'soc_evening': 90.0,
+ROWS_ENOUGH = (
+    {'date': '2026-01-10', 'weekday': 'Sat', 'grid_kwh': 26.25, 'grid_start': '2026-01-09T22:00',
+     'grid_end': '2026-01-10T05:46', 'grid_to_pct': 90.0, 'solar_kwh': 0.0, 'solar_start': None, 'solar_end': None,
+     'solar_to_pct': 90.0, 'trips_km': 0.0, 'trips_kwh': 0.0, 'soc_morning': 55.0, 'soc_evening': 90.0,
      'forecast_kwh': 0.0, 'home_hours': 24.0, 'note': 'no_trips', 'condition': '', 'car_home': True},
-    {'date': '2026-11-29', 'weekday': 'Sun', 'grid_kwh': 0.0, 'grid_start': None, 'grid_end': None,
-     'grid_to_pct': 90.0, 'solar_kwh': 0.0, 'solar_start': None, 'solar_end': None, 'solar_to_pct': 90.0,
-     'trips_km': 0.0, 'trips_kwh': 0.0, 'soc_morning': 90.0, 'soc_evening': 90.0, 'forecast_kwh': None,
-     'home_hours': 24.0, 'note': 'no_forecast', 'condition': '', 'car_home': True},
+    _idle_day('2026-01-11', 'Sun', 90.0),
 )
 NIGHTS = {
-    "26_27": (night_26_27, (90.0, 45.0, 0.0, 0.0, datetime(2026, 11, 27, 8, 0)), ROWS_26_27_045),
-    "27_28": (night_27_28, (90.0, 40.0, 0.0, 0.0, datetime(2026, 11, 28, 5, 54, 25, 116279)), ROWS_27_28_045),
+    "short": (night_short, (90.0, 45.0, 0.0, 0.0, datetime(2026, 1, 9, 8, 0)), ROWS_SHORT),
+    "enough": (night_enough, (90.0, 40.0, 0.0, 0.0, datetime(2026, 1, 10, 5, 46, 40)), ROWS_ENOUGH),
 }
-# What the car read at plan time on each night: away, BLE unknown, the Fleet limit stale at 98.
-OBSERVED = {"car_home": False, "car_plugged": False, "car_limit_pct": 98.0}
+# The car away at plan time, with a stale limit of 98.
+AWAY_STALE_LIMIT = {"car_home": False, "car_plugged": False, "car_limit_pct": 98.0}
 VARIANTS = {
-    "observed": OBSERVED,
+    "away_stale_limit": AWAY_STALE_LIMIT,
     "no_car_inputs": {},
     "home_limit_80_writer_raises": {"car_home": True, "car_plugged": True, "car_limit_pct": 80.0},
     "home_limit_unknown": {"car_home": True, "car_plugged": True},
@@ -190,36 +185,37 @@ VARIANTS = {
 
 @pytest.mark.parametrize("variant", VARIANTS)
 @pytest.mark.parametrize("night", NIGHTS)
-def test_observed_nights_keep_every_045_number(night, variant):
+def test_car_inputs_keep_every_number_of_the_night(night, variant):
     build, (target, floor, credit, credit_kwh, finish), rows = NIGHTS[night]
     result = build(**VARIANTS[variant])
-    assert (result.target, result.floor, result.credit, result.credit_kwh, result.finish) == (
-        target, floor, credit, credit_kwh, finish)
-    assert tuple(asdict(r) for r in result.per_day) == rows
+    assert (result.target, result.floor, result.credit, result.credit_kwh) == (target, floor, credit, credit_kwh)
+    assert abs(result.finish - finish) < timedelta(seconds=1)
+    assert [asdict(r) for r in result.per_day] == [
+        {k: pytest.approx(v) if isinstance(v, float) else v for k, v in row.items()} for row in rows]
     assert result.status == "ok"
 
 
-def test_night_26_27_says_best_case_and_away():
-    result = night_26_27(**OBSERVED)
-    assert result.warnings == ("car stops at 08:00: up to about 88%, goal 90%", AWAY)
-    assert (result.estimate_pct, result.car_limit_pct) == (pytest.approx(87.9), None)
+def test_short_night_says_best_case_and_away():
+    result = night_short(**AWAY_STALE_LIMIT)
+    assert result.warnings == ("car stops at 08:00: up to about 85%, goal 90%", AWAY)
+    assert (result.estimate_pct, result.car_limit_pct) == (pytest.approx(85.0), None)
 
 
-def test_night_27_28_says_away():
-    result = night_27_28(**OBSERVED)
+def test_full_night_says_away():
+    result = night_enough(**AWAY_STALE_LIMIT)
     assert result.warnings == (AWAY,)
     assert (result.estimate_pct, result.car_limit_pct) == (pytest.approx(90.0), None)
 
 
-def test_night_27_28_car_home_with_limit_80_makes_no_claim():
-    result = night_27_28(car_home=True, car_plugged=True, car_limit_pct=80.0)
+def test_full_night_car_home_with_limit_80_makes_no_claim():
+    result = night_enough(car_home=True, car_plugged=True, car_limit_pct=80.0)
     assert result.warnings == ()
     assert (result.estimate_pct, result.car_limit_pct) == (pytest.approx(90.0), 90.0)
 
 
-def test_observed_rows_still_add_up():
-    assert_rows_add_up(night_26_27(**OBSERVED), 45.0, battery_kwh=82.0, limit=98.0)
-    assert_rows_add_up(night_27_28(**OBSERVED), 56.0, battery_kwh=82.0, limit=98.0)
+def test_whole_night_rows_still_add_up():
+    assert_rows_add_up(night_short(**AWAY_STALE_LIMIT), 40.0, battery_kwh=75.0, limit=98.0)
+    assert_rows_add_up(night_enough(**AWAY_STALE_LIMIT), 55.0, battery_kwh=75.0, limit=98.0)
 
 
 # ----------------------------------------------------------------------------------- display only

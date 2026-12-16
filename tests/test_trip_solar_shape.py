@@ -1,6 +1,6 @@
 """the bell-curve PV model the trip planner falls back on when the provider has no hourly data.
 
-Pure functions, synthetic numbers only. The reference values are the Jinja macro of the live advice automation
+Pure functions, synthetic numbers only. The reference values are an independent Jinja implementation
 evaluated by hand for a 07:30..16:30 window.
 """
 from __future__ import annotations
@@ -131,13 +131,12 @@ class TestShapedHourly:
             h: pytest.approx(shaped_hourly_kwh([(6.0, 12.0)], WINDOW)[h] + shaped_hourly_kwh([(4.0, 14.0)], WINDOW)[h])
             for h in range(24)}
 
-    def test_hours_match_the_live_advice_automation(self):
-        # pv list of automation "Solar advice: tomorrow forecast and car charging" (rounded to 4 decimals there)
-        # for window 7.6..17.1, peaks 12.3 and 13.1, daily 18.0 and 11.5 kWh, scale 0.85
+    def test_hours_match_the_reference_implementation(self):
+        # Reference values rounded to 4 decimals, for window 7.6..17.1, peaks 12.3 and 13.1, daily 18.0 and 11.5 kWh, scale 0.85
         daylight = [0.1044, 1.1555, 2.3255, 3.2627, 3.8741, 4.1003, 3.913, 3.2628, 2.2032, 0.8662, 0.0073]
-        live = [0.0] * 7 + daylight + [0.0] * 6
+        reference = [0.0] * 7 + daylight + [0.0] * 6
         hours = shaped_hourly_kwh([(18.0, 12.3), (11.5, 13.1)], (7.6, 17.1), 0.85)
-        assert [hours[h] for h in range(24)] == [pytest.approx(v, abs=5e-5) for v in live]
+        assert [hours[h] for h in range(24)] == [pytest.approx(v, abs=5e-5) for v in reference]
 
     def test_no_arrays_no_hours(self):
         assert shaped_hourly_kwh([], WINDOW) == {}

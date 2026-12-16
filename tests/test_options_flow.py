@@ -38,6 +38,8 @@ from custom_components.pv_excess_control.const import (
     CONF_PRICE_SENSOR,
     CONF_PV_POWER,
     CONF_TARIFF_PROVIDER,
+    CONF_TRIP_CALENDAR,
+    CONF_TRIP_WAZE_ENTRY,
     DEFAULT_CONTROLLER_INTERVAL,
     DEFAULT_GRID_VOLTAGE,
     DEFAULT_PLANNER_INTERVAL,
@@ -613,6 +615,17 @@ class TestOptionsStepSettings:
 
         assert flow.data[CONF_CONTROLLER_INTERVAL] == 30
         assert flow.data[CONF_PLANNER_INTERVAL] == 900
+
+    @pytest.mark.asyncio
+    async def test_emptied_trip_fields_are_removed(self):
+        """Emptying the calendar switches the trip planner off."""
+        flow = _make_options_flow()
+        flow.data.update({CONF_TRIP_CALENDAR: "calendar.trips", CONF_TRIP_WAZE_ENTRY: "abc"})
+        await flow.async_step_settings(
+            user_input={CONF_CONTROLLER_INTERVAL: "30", CONF_PLANNER_INTERVAL: "900"}
+        )
+        assert CONF_TRIP_CALENDAR not in flow.data
+        assert CONF_TRIP_WAZE_ENTRY not in flow.data
 
 
 # ---------------------------------------------------------------------------

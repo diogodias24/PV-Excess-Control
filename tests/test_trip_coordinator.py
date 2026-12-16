@@ -265,6 +265,13 @@ class TestKmCache:
         }
         assert await coord._async_load_legs() == {"dddddddd": [3.0, 4.0]}
 
+    @pytest.mark.parametrize("data", [{"legs": [1, 2]}, {"legs": None}, {}, [1]])
+    async def test_a_cache_of_the_wrong_shape_starts_empty(self, hass: HomeAssistant, hass_storage, data):
+        coord, _ = await _make(hass)
+        key = f"{DOMAIN}.trip_km_cache.{coord.config_entry.entry_id}"
+        hass_storage[key] = {"version": 1, "key": key, "data": data}
+        assert await coord._async_load_legs() == {}
+
 
 class TestFailSafes:
     async def test_calendar_failure_means_no_plan(self, hass: HomeAssistant):

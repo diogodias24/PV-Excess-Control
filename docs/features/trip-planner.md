@@ -8,7 +8,9 @@ Privacy: only km, kWh and % leave the integration. Event titles and places are n
 ## Setup
 
 In the integration options choose the calendar, the Waze Travel Time entry and the origin. Without a calendar the planner
-is off and the sensors report no plan.
+is off and its sensors are not created.
+
+The planner also reads entities with fixed names. Check the list under [Entities it reads](#entities-it-reads) first.
 
 ## Sensors
 
@@ -53,8 +55,41 @@ stays in the `trips_need_pct` attribute and `warnings` says "trips need N%, capp
 raises the helper (up to 90) or sets tonight's limit slider / night target by hand (21:00 to 22:00), which still wins
 over the planner. The cap used is the `night_cap_pct` attribute.
 
-## Limitation
+## Entities it reads
 
-The planner reads a fixed set of helper and sensor names (the `E_*` constants in `trip_coordinator.py`). They match one
-specific installation. Without those entities, leave the calendar option empty: the planner stays off and the rest of the
-integration works normally.
+The names are fixed (the `E_*` constants in `trip_coordinator.py`) and match one specific installation. Without the
+required ones, leave the calendar option empty: the planner stays off and the rest of the integration works normally.
+
+Required, without them there is no plan:
+
+| Entity | Meaning |
+| --- | --- |
+| `input_select.tesla_charge_mode_helper` | charge mode; a plan needs `Charge at Night` or `Solar + Night Buffer` |
+| `input_number.solar_advice_car_battery_kwh` | usable battery size of the car |
+| origin (integration option, default `zone.home`) | needs `latitude` and `longitude` |
+
+Optional, with the value used when missing (`warnings` names most of them):
+
+| Entity | Meaning | Without it |
+| --- | --- | --- |
+| `sensor.tesla_ble_charge_level`, else `sensor.tesla_battery_level` | car battery level | assumed empty |
+| `input_number.tesla_solar_limit_pct` | charge limit on solar | no solar credit, limit 80 |
+| `input_text.solar_advice_baseline_kw` | house load, 24 comma-separated kW values | no solar credit |
+| `input_select.tesla_pool_policy` | pool load during the day: `Car Priority` or a name starting with `Winter` = 0 kW, `Everything Together` = 3.8 kW | no solar credit |
+| `binary_sensor.k10_storm_active` | storm mode of the home battery | no solar credit |
+| `input_boolean.trip_planner_weather`, `sensor.weather_warning_level` | weather warnings; switch the first one off to ignore them | no solar credit |
+| `sensor.energy_production_today_2` / `_3`, `sensor.energy_production_tomorrow_2` / `_3`, their `sensor.power_highest_peak_time_*`, `sun.sun` | solar per array, used when the forecast provider has no hourly data | no solar credit |
+| `sensor.solar_forecast_today`, `sensor.solar_forecast_tomorrow` | sets the morning target of the home battery | 35 % |
+| `input_number.solar_advice_forecast_scale` | correction factor for the forecast | 1 |
+| `input_number.trip_planner_min_target` | lowest target in % | 40 |
+| `input_number.trip_planner_surplus` | margin on top of the trips in % | 25 |
+| `input_number.trip_planner_charge_kw` | charging power in kW | 4.2 |
+| `input_number.trip_planner_night_gain` | % charged in a whole night | 40 |
+| `input_number.trip_planner_night_cap_pct` | night ceiling in % | 80 |
+| `input_number.trip_planner_horizon_min_days` | days planned ahead | 2 |
+| `input_number.trip_planner_wh_per_km_override`, `input_text.trip_planner_learned` (`km;percent`), `input_number.trip_planner_wh_per_km_default` | consumption, first valid one wins | built-in default |
+| `input_text.trip_planner_routine_km` | daily routine, 7 values Monday to Sunday separated by `;` | none |
+| `input_text.trip_planner_places` | your place names, `name=lat,lon;name=lat,lon` | none |
+| `input_text.trip_planner_geo_1` to `_3` | place memory | none |
+| `number.tesla_ble_charging_limit`, `number.tesla_charge_limit`, `binary_sensor.tesla_home_best`, `binary_sensor.tesla_plugged_best` | only for the estimate | no car limit in the estimate |
+| `weather.forecast_home` | condition shown per day | no conditions |

@@ -49,6 +49,8 @@ except ImportError:
     SubentryFlowResult = dict  # type: ignore[assignment, misc]
 
 from .const import (
+    CONF_BATTERY_ASSIST_MAX_SHARE,
+    CONF_BATTERY_ASSIST_MIN_SOC,
     CONF_ACTUAL_POWER_ENTITY,
     CONF_ALLOW_GRID_CHARGING,
     CONF_ALLOW_GRID_SUPPLEMENT,
@@ -1968,6 +1970,11 @@ class ApplianceSubentryFlowHandler(_SubentryBase):  # type: ignore[misc]
                         self._data.pop(key, None)
                 title = self._data.get(CONF_APPLIANCE_NAME, "Appliance")
                 try:
+                    # Not on the form: keep what the number entities saved while it was open
+                    current = self._get_reconfigure_subentry().data
+                    for key in (CONF_BATTERY_ASSIST_MAX_SHARE, CONF_BATTERY_ASSIST_MIN_SOC):
+                        if key in current:
+                            self._data[key] = current[key]
                     return self.async_update_and_abort(
                         self._get_entry(),
                         self._get_reconfigure_subentry(),

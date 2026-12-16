@@ -1,8 +1,8 @@
 """per-appliance averaging windows follow the real controller interval.
 
 The optimizer converted ``averaging_window`` (seconds) to history entries with a
-hard-coded 30 s, while live runs ``controller_interval`` 60 s: the pool pump's 120 s
-window really covered 4 min and the Tesla's 300 s covered 10 min.
+hard-coded 30 s. With a ``controller_interval`` of 60 s a 120 s window really covered
+4 min and a 300 s window 10 min.
 
 W1 the window length in cycles comes from the coordinator's update_interval, passed
    to every optimize() call (no second copy of the interval).
@@ -23,7 +23,7 @@ from custom_components.pv_excess_control.const import (
     SHED_COOLDOWN_BYPASS_WINDOW_S,
 )
 from custom_components.pv_excess_control.models import Action
-from tests.test_start_gates import LIVE_EXCESS, _IDX_0957, _heater, _history, _pool, _ps, _run
+from tests.test_start_gates import CLOUDY_THEN_IMPORT, _FIRST_DEEP_IMPORT, _heater, _history, _pool, _ps, _run
 from tests.test_optimizer import _make_appliance, _make_state, _optimizer_for_tests
 
 _WINDOW_REASON = "Waiting for excess readings over its averaging window"
@@ -54,8 +54,8 @@ class TestWindowFollowsControllerInterval:
     @pytest.mark.parametrize(
         ("window", "interval", "entries"),
         [
-            (120, 60, 2),    # live pool pump
-            (300, 60, 5),    # live Tesla
+            (120, 60, 2),    # pool pump
+            (300, 60, 5),    # EV charger
             (120, 30, 4),    # default interval: unchanged
             (300, 30, 10),
             (600, 60, 10),
@@ -72,7 +72,7 @@ class TestWindowFollowsControllerInterval:
              [_make_state(id="pool")], controller_interval=interval)
         assert opt._appliance_avg_excess["pool"] == pytest.approx(_mean_last(values, entries))
 
-    def test_live_pool_window_at_60s_is_two_cycles(self):
+    def test_pool_window_at_60s_is_two_cycles(self):
         opt = _optimizer_for_tests(min_good_samples=3)
         values = _ramp()
         history = _history(values)
@@ -80,7 +80,7 @@ class TestWindowFollowsControllerInterval:
              controller_interval=60)
         assert opt._appliance_avg_excess["pool"] == pytest.approx(_mean_last(values, 2))
 
-    def test_live_tesla_window_at_60s_is_five_cycles(self):
+    def test_tesla_window_at_60s_is_five_cycles(self):
         opt = _optimizer_for_tests(min_good_samples=3)
         values = _ramp()
         history = _history(values)
@@ -253,8 +253,8 @@ class TestWindowWithoutReadingsDoesNotStart:
 # ---------------------------------------------------------------------------
 
 def _shed_cycle_60(upto: int, app=None):
-    """As test_start_gates._shed_cycle, but with the live 60 s interval."""
-    window = list(LIVE_EXCESS[: upto + 1])
+    """As test_start_gates._shed_cycle, but returns the optimizer too."""
+    window = list(CLOUDY_THEN_IMPORT[: upto + 1])
     history = _history([1300.0] * (60 - len(window)) + window, soc=96.0)[-60:]
     opt = _optimizer_for_tests(min_good_samples=3, off_threshold=-50)
     app = app or _pool()
@@ -263,28 +263,28 @@ def _shed_cycle_60(upto: int, app=None):
 
 
 class TestShedWindowsAt60s:
-    def test_short_default_window_is_two_cycles(self):
-        assert SHED_COOLDOWN_BYPASS_WINDOW_S == 120
-        opt, _ = _shed_cycle_60(_IDX_0957 + 1, app=_pool(averaging_window=None, min_battery_soc_start=None))
-        assert opt._short_window_avg_excess == pytest.approx((-2570.0 - 3560.0) / 2)
-
-    def test_pool_own_window_bypasses_at_first_deep_import_cycle(self):
-        """09:57:26 at 60 s: own window = 740, -2570 -> mean -915 W < -200 W -> immediate OFF.
-        With the hard-coded 30 s (4 cycles: 430, 1000, 740, -2570 -> -100 W) it was held."""
-        opt, d = _shed_cycle_60(_IDX_0957)
+    def test_one_deep_import_reading_is_held(self):
+        """Own window = 740, -2570 -> mean -915 W, but a single reading may be a kettle."""
+        assert SHED_COOLDOWN_BYPASS_WINDOW_S == 300
+        opt, d = _shed_cycle_60(_FIRST_DEEP_IMPORT)
         assert opt._appliance_avg_excess["pool"] == pytest.approx(-915.0)
+        assert d.action == Action.OFF
+        assert d.bypasses_cooldown is False
+
+    def test_fifth_deep_import_reading_bypasses(self):
+        _, d = _shed_cycle_60(_FIRST_DEEP_IMPORT + 4)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is True
 
     def test_short_default_window_bypasses_at_60s(self):
-        """Without an own window: 2 good cycles at 60 s are enough (min_good_samples=3 no longer voids it)."""
-        _, d = _shed_cycle_60(_IDX_0957 + 1, app=_pool(averaging_window=None, min_battery_soc_start=None))
+        """Without an own window: 5 import readings at 60 s are enough."""
+        _, d = _shed_cycle_60(_FIRST_DEEP_IMPORT + 4, app=_pool(averaging_window=None, min_battery_soc_start=None))
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is True
 
     def test_dip_then_recovery_is_not_sustained(self):
-        """09:53:26 (-250 after the missing 09:52 reading): own window is not full -> no bypass on it."""
-        idx = LIVE_EXCESS.index(-250.0)
+        """-250 after a missing reading: own window is not full -> no bypass on it."""
+        idx = CLOUDY_THEN_IMPORT.index(-250.0)
         opt, d = _shed_cycle_60(idx, app=_pool(min_battery_soc_start=None))
         assert "pool" not in opt._appliance_avg_excess
         assert d.bypasses_cooldown is False

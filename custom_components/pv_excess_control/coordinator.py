@@ -30,7 +30,9 @@ from .const import (
     CONF_BATTERY_ASSIST_MIN_SOC,
     DEFAULT_BATTERY_ASSIST_MAX_SHARE,
     DEFAULT_BATTERY_ASSIST_MIN_SOC,
+    MAX_AVERAGING_WINDOW_S,
     MAX_BATTERY_ASSIST_SHARE,
+    MAX_HISTORY_SIZE,
     CONF_ALLOW_GRID_CHARGING,
     CONF_APPLIANCE_ENTITY,
     CONF_AVERAGING_WINDOW,
@@ -163,7 +165,7 @@ from .models import (
     TariffInfo,
 )
 from .analytics import AnalyticsTracker
-from .daily_counters import STORAGE_VERSION, DailyCounters, build_payload, parse_payload
+from .daily_counters import STORAGE_VERSION, DailyCounters, build_payload, parse_payload, storage_key
 from .inverter_control import InverterGridChargeController
 from .notifications import NotificationManager
 from .optimizer import Optimizer
@@ -181,9 +183,6 @@ _UNAVAILABLE_STATES = {STATE_UNAVAILABLE, STATE_UNKNOWN, "none", ""}
 # (None) so the optimizer never treats a transient tracker outage as an
 # explicit "away" (which would yank the car off mid-session).
 _AWAY_STATES = {"not_home", "away", "off", "false", "no", "0", ""}
-
-# Maximum number of power history entries to keep (~30 min at 30s intervals)
-MAX_HISTORY_SIZE = 60
 
 # Multipliers to normalise power values to watts.
 _POWER_UNIT_MULTIPLIERS: dict[str, float] = {
@@ -393,30 +392,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.appliance_switch_intervals: dict[str, int] = {}
         self.appliance_restart_intervals: dict[str, int | None] = {}
 
-        # Initialize runtime priorities and runtime limits from saved subentry data
-        subentries = getattr(config_entry, "subentries", {})
-        for subentry_id, subentry in subentries.items():
-            d = subentry.data
-            saved_priority = d.get(CONF_APPLIANCE_PRIORITY, 500)
-            self.appliance_priorities[subentry_id] = saved_priority
-            # Seed only when the key exists; absence means "no override" —
-            # the read path falls through to subentry.data.
-            if CONF_MIN_DAILY_RUNTIME in d:
-                self.appliance_min_daily_runtime[subentry_id] = d[CONF_MIN_DAILY_RUNTIME]
-            if CONF_MAX_DAILY_RUNTIME in d:
-                self.appliance_max_daily_runtime[subentry_id] = d[CONF_MAX_DAILY_RUNTIME]
-            if CONF_MIN_BATTERY_SOC_START in d:
-                self.appliance_min_battery_soc_start[subentry_id] = d[CONF_MIN_BATTERY_SOC_START]
-            saved_interval = d.get(CONF_SWITCH_INTERVAL, DEFAULT_SWITCH_INTERVAL)
-            # Clamp to minimum of 5s to protect against legacy configs that may have stored 0
-            self.appliance_switch_intervals[subentry_id] = int(max(5, saved_interval))
-            self.appliance_restart_intervals[subentry_id] = d.get(CONF_RESTART_INTERVAL)
-            self.appliance_battery_assist_max_share[subentry_id] = float(
-                d.get(CONF_BATTERY_ASSIST_MAX_SHARE, DEFAULT_BATTERY_ASSIST_MAX_SHARE)
-            )
-            self.appliance_battery_assist_min_soc[subentry_id] = float(
-                d.get(CONF_BATTERY_ASSIST_MIN_SOC, DEFAULT_BATTERY_ASSIST_MIN_SOC)
-            )
+        self.seed_runtime_settings()
 
         # Track last-set battery discharge limit to avoid redundant calls.
         # Seed from actual entity value on startup to avoid unnecessary service calls.
@@ -554,7 +530,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._daily_store = Store(
                     self.hass,
                     STORAGE_VERSION,
-                    f"{DOMAIN}.{self.config_entry.entry_id}.daily_counters",
+                    storage_key(self.config_entry.entry_id),
                 )
             raw = await self._daily_store.async_load()
         except Exception:  # noqa: BLE001 - a bad store must never block setup
@@ -806,10 +782,13 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _fmt(power_state.excess_power),
         )
 
-        # 2. Append to history (keep last MAX_HISTORY_SIZE entries)
+        # 2. Append to history, long enough for the longest averaging window
         self.power_history.append(power_state)
-        if len(self.power_history) > MAX_HISTORY_SIZE:
-            self.power_history.pop(0)
+        history_size = max(
+            MAX_HISTORY_SIZE,
+            math.ceil(MAX_AVERAGING_WINDOW_S / self.update_interval.total_seconds()),
+        )
+        del self.power_history[:-history_size]
 
         # 3. Run planner on its interval
         self._planner_counter += 1
@@ -1197,8 +1176,12 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 pv_production - load_power if pv_production is not None else None
             )
         else:
-            # Neither grid nor load configured — misconfiguration, not outage.
-            excess_power = 0.0
+            # Load sensor configured but unavailable: an outage, so unknown.
+            # Otherwise neither grid nor load is configured (misconfiguration)
+            # or the load reads 0.
+            excess_power = (
+                None if data.get(CONF_LOAD_POWER) and load_power is None else 0.0
+            )
 
         return PowerState(
             pv_production=pv_production,
@@ -1215,6 +1198,40 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ------------------------------------------------------------------
     # Appliance configuration
     # ------------------------------------------------------------------
+
+    def seed_runtime_settings(self) -> None:
+        """Load the settings the number entities can change from the subentries.
+
+        Runs at setup and again after each subentry update, so a change made
+        in the appliance form takes effect without a reload. The number
+        entities save to the subentry too: it always holds the latest edit.
+        """
+        subentries = getattr(self.config_entry, "subentries", {})
+        for subentry_id, subentry in subentries.items():
+            d = subentry.data
+            saved_priority = d.get(CONF_APPLIANCE_PRIORITY, 500)
+            self.appliance_priorities[subentry_id] = saved_priority
+            # Seed only when the key exists; absence means "no override" —
+            # the read path falls through to subentry.data.
+            for key, runtime in (
+                (CONF_MIN_DAILY_RUNTIME, self.appliance_min_daily_runtime),
+                (CONF_MAX_DAILY_RUNTIME, self.appliance_max_daily_runtime),
+                (CONF_MIN_BATTERY_SOC_START, self.appliance_min_battery_soc_start),
+            ):
+                if key in d:
+                    runtime[subentry_id] = d[key]
+                else:
+                    runtime.pop(subentry_id, None)
+            saved_interval = d.get(CONF_SWITCH_INTERVAL, DEFAULT_SWITCH_INTERVAL)
+            # Clamp to minimum of 5s to protect against legacy configs that may have stored 0
+            self.appliance_switch_intervals[subentry_id] = int(max(5, saved_interval))
+            self.appliance_restart_intervals[subentry_id] = d.get(CONF_RESTART_INTERVAL)
+            self.appliance_battery_assist_max_share[subentry_id] = float(
+                d.get(CONF_BATTERY_ASSIST_MAX_SHARE, DEFAULT_BATTERY_ASSIST_MAX_SHARE)
+            )
+            self.appliance_battery_assist_min_soc[subentry_id] = float(
+                d.get(CONF_BATTERY_ASSIST_MIN_SOC, DEFAULT_BATTERY_ASSIST_MIN_SOC)
+            )
 
     def _min_battery_soc_start(self, subentry_id: str, sub_data: Any) -> float | None:
         """Start-gate threshold: runtime dict first, then subentry.data; None and 0 mean gate off."""

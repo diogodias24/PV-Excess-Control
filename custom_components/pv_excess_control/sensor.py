@@ -28,7 +28,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_APPLIANCE_NAME, DOMAIN, MANUFACTURER
+from .const import CONF_APPLIANCE_NAME, CONF_TRIP_CALENDAR, DOMAIN, MANUFACTURER
 from .coordinator import PvExcessCoordinator
 from .trip_coordinator import TripCoordinator, TripSnapshot
 from .models import BatteryDischargeAction
@@ -50,13 +50,14 @@ async def async_setup_entry(
         PvPlanConfidenceSensor(coordinator),
     ]
 
-    # Trip planner sensors (shadow mode: they expose the plan, nothing writes it)
-    trip: TripCoordinator = hass.data[DOMAIN][f"{config_entry.entry_id}_trip"]
-    entities.extend([
-        TripNightTargetSensor(trip),
-        TripPlannedGridKwhSensor(trip),
-        TripPlannedSolarKwhSensor(trip),
-    ])
+    # Trip planner sensors, only with a calendar (they expose the plan, nothing writes it)
+    if config_entry.data.get(CONF_TRIP_CALENDAR):
+        trip: TripCoordinator = hass.data[DOMAIN][f"{config_entry.entry_id}_trip"]
+        entities.extend([
+            TripNightTargetSensor(trip),
+            TripPlannedGridKwhSensor(trip),
+            TripPlannedSolarKwhSensor(trip),
+        ])
 
     # Per-appliance sensors from subentries
     subentries = getattr(config_entry, "subentries", {})

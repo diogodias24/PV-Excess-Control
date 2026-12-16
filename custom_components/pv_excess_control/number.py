@@ -580,7 +580,8 @@ class ApplianceMinBatterySocStartNumber(CoordinatorEntity[PvExcessCoordinator], 
 
     Runtime twin of the subentry's "Min Battery SoC to Start", so an
     automation or the owner can move it without a reload. 0 = gate off.
-    Only blocks OFF->ON; a running appliance is never stopped by it.
+    Blocks OFF->ON; a running appliance is never stopped by it alone (see
+    Optimizer._shed_bypasses_cooldown for what it changes in a shed).
     Writes persist to the subentry, which does not trigger a reload.
     """
 

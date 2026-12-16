@@ -4,7 +4,7 @@
 - Scope: `custom_components/pv_excess_control/` only: new `daily_counters.py` (pure), `coordinator.py`, `__init__.py`. Tests in `tests/test_daily_counters.py`.
 
 ## Context
-`runtime_today`, `energy_today` and `activations_today` lived only in memory (`appliance_states`, `_activations_today`). Any HA restart or integration reload set them to zero. Live, 2026-11-03: the pool pump had run 3.4 h, a restart at 17:30:41Z zeroed it, and at 18:24 the optimizer's min-daily-runtime "deadline must-run" fired on battery power because it believed the pump had not run at all.
+`runtime_today`, `energy_today` and `activations_today` lived only in memory (`appliance_states`, `_activations_today`). Any HA restart or integration reload set them to zero. For example, a pool pump had run 3.4 h, a restart in the afternoon zeroed it, and an hour later the optimizer's min-daily-runtime "deadline must-run" fired on battery power because it believed the pump had not run at all.
 
 The same zeroing also hurts the other limits: `max_daily_runtime` counts from 0 again (a capped appliance may run again), and `max_daily_activations` counts from 0 again.
 
@@ -12,7 +12,7 @@ The same zeroing also hurts the other limits: `max_daily_runtime` counts from 0 
 Store the three counters per appliance, with the local date they belong to, in a Home Assistant `Store` (`.storage/pv_excess_control.<entry_id>.daily_counters`, version 1):
 
 ```json
-{"date": "2026-11-03", "appliances": {"<subentry_id>": {"runtime_seconds": 12240.0, "energy_kwh": 3.4, "activations": 2}}}
+{"date": "2026-01-05", "appliances": {"<subentry_id>": {"runtime_seconds": 12240.0, "energy_kwh": 3.4, "activations": 2}}}
 ```
 
 - **Restore** (`_async_setup`, before the first refresh): used only if the stored date equals today's date in the HA time zone. A different date, a missing store, an unreadable store or a malformed payload gives zeros. Ids that are no longer appliance subentries are dropped, and a malformed entry only drops itself. Runtime is capped at 24 h.

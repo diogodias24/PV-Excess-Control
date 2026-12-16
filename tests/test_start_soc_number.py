@@ -1,7 +1,7 @@
 """Runtime "Min Battery SoC to Start" number: read path, writes, seeding, cleanup, no reload, gate."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock
 
@@ -238,6 +238,31 @@ class TestNoReload:
         assert len(fired) == 4, "the update listener must really have run for every write"
         reload.assert_not_called()
         assert entry.subentries["tesla"].data[CONF_MIN_BATTERY_SOC_START] == 30.0
+
+    async def test_form_edit_reaches_the_coordinator_without_reload(self, hass: HomeAssistant):
+        entry = _tesla_entry(hass)
+        reload = self._wire(hass, entry)
+        coord = PvExcessCoordinator(hass, entry)
+        hass.data[DOMAIN][entry.entry_id] = coord
+        subentry = entry.subentries["tesla"]
+
+        def seen():
+            return coord._get_appliance_config_by_id("tesla")
+
+        hass.config_entries.async_update_subentry(
+            entry, subentry,
+            data={**TESLA, CONF_MIN_BATTERY_SOC_START: 95, "min_daily_runtime": 60, "appliance_priority": 7},
+        )
+        await hass.async_block_till_done()
+        assert (seen().min_battery_soc_start, seen().priority) == (95, 7)
+        assert seen().min_daily_runtime == timedelta(minutes=60)
+
+        cleared = {k: v for k, v in TESLA.items() if k != CONF_MIN_BATTERY_SOC_START}
+        hass.config_entries.async_update_subentry(entry, subentry, data=cleared)
+        await hass.async_block_till_done()
+        assert seen().min_battery_soc_start is None
+        assert seen().min_daily_runtime is None
+        reload.assert_not_called()
 
     async def test_control_adding_a_subentry_still_reloads(self, hass: HomeAssistant):
         entry = _tesla_entry(hass)

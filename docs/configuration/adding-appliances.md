@@ -71,7 +71,7 @@ The planner uses these constraints to schedule appliances in advance, using chea
 |-------|-------------|
 | **Start After** | Earliest time of day the appliance is allowed to turn on (e.g., `08:00`) |
 | **End Before** | Latest time of day the appliance is allowed to run (e.g., `20:00`) |
-| **Min Battery SoC to Start** | Home battery level (%) the appliance waits for before it may start. Empty or `0` = off. Only blocks a start; a running appliance is not stopped by it. Also available as the number entity `<name> Min Battery SoC to Start`, which an automation can change at any time without reloading the integration (the value is saved back to this setting). |
+| **Min Battery SoC to Start** | Home battery level (%) the appliance waits for before it may start. Empty or `0` = off. It blocks a start; a running appliance is not stopped by it alone. But when the appliance has to stop for lack of excess while the battery is more than 2 points below this level, it stops at once instead of waiting for the switch interval. Also available as the number entity `<name> Min Battery SoC to Start`, which an automation can change at any time without reloading the integration (the value is saved back to this setting). |
 
 Outside of the configured time window, the optimizer will not turn the appliance on. This is useful for appliances that should only run during daytime hours (e.g., a pool pump) or to avoid running noisy appliances at night.
 
