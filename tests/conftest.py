@@ -254,6 +254,7 @@ def coordinator_factory():
         coord.appliance_battery_assist_min_soc = {}
         coord.appliance_min_daily_runtime = {}
         coord.appliance_max_daily_runtime = {}
+        coord.appliance_min_battery_soc_start = {}
         coord.battery_strategy = BatteryStrategy.BALANCED
         coord._plan_influence = PlanInfluence.LIGHT
         coord._last_discharge_limit = None

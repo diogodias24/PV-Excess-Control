@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from custom_components.pv_excess_control.const import (
     BATTERY_ASSIST_SOC_HYSTERESIS,
+    DEFAULT_CONTROLLER_INTERVAL,
     DEFAULT_DYNAMIC_ON_THRESHOLD,
     DEFAULT_GRID_VOLTAGE,
     DEFAULT_NOT_DRAWING_THRESHOLD_W,
@@ -25,6 +26,7 @@ from custom_components.pv_excess_control.const import (
     MAX_BATTERY_ASSIST_SHARE,
     NOT_DRAWING_GRACE_SECONDS,
     SHED_COOLDOWN_BYPASS_IMPORT_W,
+    SHED_COOLDOWN_BYPASS_WINDOW_S,
 )
 from custom_components.pv_excess_control.models import (
     Action,
@@ -90,6 +92,18 @@ class Optimizer:
         # on the Optimizer instance, which the coordinator keeps across cycles.
         self._assist_blocked: set[str] = set()
         self._battery_soc: float | None = None
+        # Whether a battery SoC sensor is configured at all. With one configured,
+        # a None SoC means "sensor unavailable" and the start gate fails closed.
+        self._battery_soc_configured: bool = False
+        self._avg_excess: float | None = None
+        self._appliance_avg_excess: dict[str, float] = {}
+        # Appliances with their own averaging_window that has too few good
+        # readings this cycle: they must not start on the global average.
+        self._window_short: set[str] = set()
+        self._short_window_avg_excess: float | None = None
+        # Power each appliance's ALLOCATE decision reserved this cycle; PREEMPT
+        # refunds exactly this when it defers a start that is not running yet.
+        self._allocated_power: dict[str, float] = {}
 
     def optimize(
         self,
@@ -105,6 +119,8 @@ class Optimizer:
         battery_protection_active: bool = False,
         force_charge: bool = False,
         auto_grid_charge_engaged: bool = False,
+        battery_soc_configured: bool = False,
+        controller_interval: float | None = DEFAULT_CONTROLLER_INTERVAL,
     ) -> OptimizerResult:
         """Run the optimization cycle and return decisions.
 
@@ -113,10 +129,19 @@ class Optimizer:
         Phase 2.5: PREEMPT - shed lower-priority ON appliances for higher-priority IDLE ones
         Phase 3:   SHED - reduce/turn off lowest priority when over-budget
         Phase 4:   BATTERY DISCHARGE PROTECTION - limit discharge for big consumers
+
+        ``battery_soc_configured`` tells the SoC start gate whether a None
+        ``battery_soc`` is an unavailable sensor (fail closed) or no battery
+        sensor at all (gate is a no-op).
+
+        ``controller_interval`` is the seconds between two ``power_history``
+        entries (the coordinator's update_interval); it converts the
+        averaging windows, configured in seconds, to history entries.
         """
         self._plan_influence = plan_influence
         self._grid_supplement_count = 0
         self._battery_soc = power_state.battery_soc
+        self._battery_soc_configured = battery_soc_configured
 
         # Build lookup of appliance states by ID
         state_by_id: dict[str, ApplianceState] = {
@@ -136,6 +161,11 @@ class Optimizer:
 
         # Phase 1: ASSESS
         avg_excess = self._calculate_average_excess(power_history)
+        self._avg_excess = avg_excess
+        self._appliance_avg_excess = {}
+        self._window_short = set()
+        self._short_window_avg_excess = None
+        self._allocated_power = {}
 
         _LOGGER.debug(
             "Optimizer start: %d appliances, avg_excess=%s, current_excess=%s",
@@ -170,21 +200,24 @@ class Optimizer:
             )
 
         # Pre-compute per-appliance averaged excess for those with custom windows.
-        # If the narrow window has fewer than min_good_samples good samples,
-        # _calculate_average_excess returns None — we simply do not record a
-        # per-appliance entry, so the allocation loop below uses the main
-        # avg_budget fallback (the same branch as appliances with no
-        # custom window).
-        self._appliance_avg_excess: dict[str, float] = {}
-        controller_interval = 30  # default, used for window→entry count conversion
+        # If the window has too few good samples (see _window_average_excess)
+        # no per-appliance entry is recorded: a running appliance uses the main
+        # avg_budget fallback, an off one is not started this cycle (below).
+        if controller_interval is None or controller_interval <= 0:
+            controller_interval = DEFAULT_CONTROLLER_INTERVAL
         for app in appliances:
             if app.averaging_window is not None and app.averaging_window > 0:
-                # Calculate how many history entries fit in the custom window
-                entries_needed = max(1, int(app.averaging_window / controller_interval))
-                recent = power_history[-entries_needed:] if len(power_history) >= entries_needed else power_history
-                per_app_avg = self._calculate_average_excess(recent)
+                per_app_avg = self._window_average_excess(
+                    power_history, app.averaging_window, controller_interval,
+                )
                 if per_app_avg is not None:
                     self._appliance_avg_excess[app.id] = per_app_avg
+                else:
+                    self._window_short.add(app.id)
+        # Short window for SHED's sustained-import test on appliances without their own window.
+        self._short_window_avg_excess = self._window_average_excess(
+            power_history, SHED_COOLDOWN_BYPASS_WINDOW_S, controller_interval,
+        )
 
         # Phase 2: ALLOCATE — dual budget model.
         # avg_budget tracks the averaged excess (used for turn-on gates
@@ -222,13 +255,42 @@ class Optimizer:
             else:
                 app_avg_budget = avg_budget
 
+            pending_before = set(self._pending_dep_decisions)
             decision, power_consumed = self._allocate_appliance(
                 appliance, state, app_avg_budget, instant_budget, plan, tariff,
                 decisions=decisions,
                 state_by_id=state_by_id,
                 battery_soc=power_state.battery_soc,
             )
+            # No current excess reading (sensor glitch), or the appliance's own
+            # averaging window lacks readings: the global averaged history alone
+            # must not start anything this cycle. Running appliances keep today's
+            # behaviour; a manual override and a helper serving a running dependent
+            # are commands, not excess decisions.
+            no_reading = power_state.excess_power is None
+            if (
+                (no_reading or appliance.id in self._window_short)
+                and not state.is_on
+                and decision.action in (Action.ON, Action.SET_CURRENT)
+                and not appliance.override_active
+                and not appliance.helper_only
+            ):
+                for dep_id in set(self._pending_dep_decisions) - pending_before:
+                    del self._pending_dep_decisions[dep_id]
+                decision = ControlDecision(
+                    appliance_id=appliance.id,
+                    action=Action.IDLE,
+                    target_current=None,
+                    reason=(
+                        "Waiting for current excess reading (sensor unavailable)"
+                        if no_reading
+                        else "Waiting for excess readings over its averaging window"
+                    ),
+                    overrides_plan=False,
+                )
+                power_consumed = 0.0
             decisions.append(decision)
+            self._allocated_power[appliance.id] = power_consumed
             _LOGGER.debug(
                 "  Allocate %s (p=%d, %sW): avg=%.0fW inst=%.0fW -> %s (%s)",
                 appliance.name, appliance.priority, appliance.nominal_power,
@@ -248,8 +310,9 @@ class Optimizer:
         # Phase 2.5: PREEMPT - shed lower-priority for higher-priority.
         # PREEMPT is a turn-on decision, so feasibility checks read
         # avg_budget. It mutates instant_budget in lockstep: both are
-        # threaded through and returned.
-        if self.enable_preemption:
+        # threaded through and returned. It only starts things, so it is
+        # skipped in a cycle without a current excess reading.
+        if self.enable_preemption and power_state.excess_power is not None:
             avg_budget, instant_budget = self._preempt(
                 decisions, sorted_appliances, state_by_id,
                 avg_budget, instant_budget,
@@ -284,17 +347,24 @@ class Optimizer:
             battery_discharge_action=battery_action,
         )
 
-    def _calculate_average_excess(self, power_history: list[PowerState]) -> float | None:
+    def _calculate_average_excess(
+        self,
+        power_history: list[PowerState],
+        min_samples: int | None = None,
+    ) -> float | None:
         """Calculate the average excess power from the history window.
 
-        Returns ``None`` when fewer than ``self._min_good_samples``
-        good samples are available. A "good" sample is one whose
-        ``excess_power`` is not ``None``, not NaN, and not Infinity.
+        Returns ``None`` when fewer than ``min_samples`` (default
+        ``self._min_good_samples``) good samples are available. A "good"
+        sample is one whose ``excess_power`` is not ``None``, not NaN,
+        and not Infinity.
 
         ``None`` signals to the optimizer's main entry that the
         current excess is untrustworthy and Phase 2/3 should be
         skipped. See the safety-only path in ``optimize()``.
         """
+        if min_samples is None:
+            min_samples = self._min_good_samples
         good_samples = [
             ps.excess_power
             for ps in power_history
@@ -302,9 +372,27 @@ class Optimizer:
             and not math.isnan(ps.excess_power)
             and not math.isinf(ps.excess_power)
         ]
-        if len(good_samples) < self._min_good_samples:
+        if len(good_samples) < min_samples:
             return None
         return sum(good_samples) / len(good_samples)
+
+    def _window_average_excess(
+        self,
+        power_history: list[PowerState],
+        window_s: float,
+        controller_interval: float,
+    ) -> float | None:
+        """Average excess over the last ``window_s`` seconds of history.
+
+        The window holds ``window_s / controller_interval`` entries (at least
+        one). A window that holds fewer entries than ``min_good_samples``
+        needs all of them good; otherwise ``min_good_samples`` applies.
+        """
+        entries = max(1, int(window_s / controller_interval))
+        return self._calculate_average_excess(
+            power_history[-entries:],
+            min_samples=min(self._min_good_samples, entries),
+        )
 
     def _plan_says_on(self, appliance_id: str, plan: Plan) -> bool:
         """Check if the plan has an ON entry for this appliance in the current time window."""
@@ -720,6 +808,25 @@ class Optimizer:
         # battery has at least this charge level. Only blocks OFF→ON — a
         # running appliance is not stopped (that's min_battery_soc's job).
         # No battery sensor configured → graceful no-op (allow start).
+        # Sensor configured but unavailable → fail closed: a dropout must not
+        # look like "no battery" and let the start through.
+        if (
+            appliance.min_battery_soc_start is not None
+            and battery_soc is None
+            and self._battery_soc_configured
+            and not state.is_on
+        ):
+            return (
+                ControlDecision(
+                    appliance_id=appliance.id,
+                    action=Action.IDLE,
+                    target_current=None,
+                    reason="Waiting for battery SoC (sensor unavailable)",
+                    overrides_plan=False,
+                    bypasses_cooldown=True,
+                ),
+                0.0,
+            )
         if (
             appliance.min_battery_soc_start is not None
             and battery_soc is not None
@@ -1082,6 +1189,7 @@ class Optimizer:
             return self._allocate_dynamic_current(
                 appliance, state, avg_budget, tariff, plan,
                 battery_soc=battery_soc,
+                instant_budget=instant_budget,
             )
 
         # --- Standard (on/off) appliances (currently OFF) ---
@@ -1257,6 +1365,7 @@ class Optimizer:
         tariff: TariffInfo,
         plan: Plan | None = None,
         battery_soc: float | None = None,
+        instant_budget: float | None = None,
     ) -> tuple[ControlDecision, float]:
         """Allocate a dynamic current appliance (e.g., EV charger).
 
@@ -1264,9 +1373,11 @@ class Optimizer:
             amps = avg_budget / (grid_voltage * phases)
         Then clamps to [min_current, max_current].
 
-        This is only called for appliances that are currently OFF, so the
-        averaged view (``avg_budget``) is the right conservative gate for
-        a new start.
+        This is only called for appliances that are currently OFF. A plain
+        start needs both views to clear the minimum: ``min(instant_budget,
+        avg_budget)`` is the gate, so a sunny spell still in the average
+        cannot start a car the sun has already stopped feeding. The start
+        amperage still comes from ``avg_budget``.
         """
         phases = max(appliance.phases, 1)
 
@@ -1296,8 +1407,14 @@ class Optimizer:
             if assist_factor > 1.0 and avg_budget > 0
             else avg_budget
         )
+        gate_budget = avg_budget if instant_budget is None else min(instant_budget, avg_budget)
+        assist_gate_budget = (
+            gate_budget * assist_factor
+            if assist_factor > 1.0 and gate_budget > 0
+            else gate_budget
+        )
 
-        if assist_budget < min_watts_needed:
+        if assist_gate_budget < min_watts_needed:
             # Not enough excess — try grid supplementation if tariff is cheap
             if (
                 appliance.allow_grid_supplement
@@ -1368,7 +1485,15 @@ class Optimizer:
                         min_power,
                     )
 
-            if assist_factor > 1.0:
+            if assist_budget >= min_watts_needed:
+                # The average clears the minimum, the instant reading does not.
+                # Deliberately not worded "insufficient excess": PREEMPT only
+                # acts on IDLE decisions whose averaged excess fell short.
+                idle_reason = (
+                    f"Waiting for instant excess ({assist_gate_budget:.0f}W < "
+                    f"{min_watts_needed:.0f}W needed, averaged {avg_budget:.0f}W)"
+                )
+            elif assist_factor > 1.0:
                 idle_reason = format_battery_assist_waiting(
                     max(avg_budget, 0.0), min_watts_needed / assist_factor,
                     100.0 / assist_factor, battery_soc, appliance.battery_assist_min_soc,
@@ -1666,8 +1791,15 @@ class Optimizer:
         Modifies decisions in-place by replacing entries. Tracks both
         budgets in lockstep: every freed/consumed power delta applied to
         avg_budget is mirrored to instant_budget. Feasibility checks and
-        target_amps computation use avg_budget (PREEMPT is a conservative
-        turn-on decision).
+        target_amps computation use the budget ALLOCATE used for the
+        candidate (its own averaging window when it has one, else
+        avg_budget): PREEMPT is a conservative turn-on decision.
+
+        A start through PREEMPT holds to the same rules as ALLOCATE: the
+        candidate's start gates are re-checked, and something lower-priority
+        must actually be given up for it. A lower-priority appliance that is
+        running is turned OFF; one ALLOCATE only decided to start this cycle
+        is not running, so it is deferred (IDLE) rather than switched.
 
         Returns:
             (new_avg_budget, new_instant_budget) — both updated with the
@@ -1697,6 +1829,30 @@ class Optimizer:
         idle_candidates.sort(key=lambda item: (item[1].priority, item[0]))
 
         for idle_id, idle_app in idle_candidates:
+            # Re-check the start gates ALLOCATE applies (SoC start gate, max
+            # activations, time window, EV gates, ...). A gate that blocks
+            # the start also means nothing is shed for it.
+            idle_state = state_by_id.get(idle_id)
+            if idle_state is None:
+                continue
+            if self._apply_safety_rules(
+                idle_app, idle_state,
+                decisions=decisions,
+                state_by_id=state_by_id,
+                battery_soc=self._battery_soc,
+            ) is not None:
+                continue
+            # Its own averaging window lacks readings: ALLOCATE would not start
+            # it on the global average, so PREEMPT does not either.
+            if idle_id in self._window_short:
+                continue
+
+            # Same budget ALLOCATE used: the per-appliance window average,
+            # carried through the same consumption as avg_budget.
+            budget_offset = 0.0
+            if idle_id in self._appliance_avg_excess and self._avg_excess is not None:
+                budget_offset = self._appliance_avg_excess[idle_id] - self._avg_excess
+
             # Calculate power_needed to start this appliance
             if idle_app.dynamic_current and idle_app.current_entity:
                 phases = max(idle_app.phases, 1)
@@ -1770,42 +1926,81 @@ class Optimizer:
                 ):
                     continue
 
-                # Calculate freed power
-                freed = (
-                    state.current_power
-                    if state and state.current_power > 0
-                    else app.nominal_power
-                )
+                if state is not None and state.is_on:
+                    # Calculate freed power
+                    freed = (
+                        state.current_power
+                        if state.current_power > 0
+                        else app.nominal_power
+                    )
+                else:
+                    # A start decided this cycle: refund what ALLOCATE reserved.
+                    # A start that brings its (off) dependency along is not
+                    # displaced: that would leave the dependency switched on.
+                    if app.requires_appliance:
+                        req_state = state_by_id.get(app.requires_appliance)
+                        if req_state is None or not req_state.is_on:
+                            continue
+                    freed = self._allocated_power.get(app.id, app.nominal_power)
+                    if freed <= 0:
+                        continue
                 preemptable.append((app.id, app, freed))
 
             # Sort preemptable: highest priority number first (least important first)
             preemptable.sort(key=lambda item: (-item[1].priority, item[0]))
 
             # Accumulate freed power until we have enough.
-            # Feasibility check uses avg_budget (the conservative turn-on view).
+            # Feasibility check uses the candidate's ALLOCATE budget. A stopped
+            # dynamic-current appliance needs the instant view too, as in
+            # _allocate_dynamic_current; otherwise SHED would cancel the start
+            # after the lower-priority load was already given up.
+            def _start_budget() -> float:
+                budget = avg_budget + budget_offset
+                if idle_app.dynamic_current and idle_app.current_entity:
+                    budget = min(budget, instant_budget)
+                return budget
+
             total_freed = 0.0
             to_preempt: list[tuple[str, ApplianceConfig, float]] = []
             for p_id, p_app, freed in preemptable:
                 to_preempt.append((p_id, p_app, freed))
                 total_freed += freed
-                if avg_budget + total_freed >= power_needed:
+                if _start_budget() + total_freed >= power_needed:
                     break
 
-            # Check if enough power can be freed (against avg_budget)
-            if avg_budget + total_freed < power_needed:
+            # Nothing to give up means no preemption: the IDLE
+            # "Insufficient excess" decision stands.
+            if not to_preempt:
+                continue
+
+            # Check if enough power can be freed
+            if _start_budget() + total_freed < power_needed:
                 continue  # Not enough even with all candidates; skip this idle appliance
 
-            # Execute preemption: replace preempted decisions with OFF.
-            # Freed power credits BOTH budgets in lockstep.
+            # Execute preemption: a running appliance is turned OFF, a start
+            # decided this cycle is deferred. Freed power credits BOTH
+            # budgets in lockstep.
+            shed_running = False
             for p_id, p_app, freed in to_preempt:
                 idx = decision_index[p_id]
-                decisions[idx] = ControlDecision(
-                    appliance_id=p_id,
-                    action=Action.OFF,
-                    target_current=None,
-                    reason=f"Preempted for higher-priority {idle_app.name}",
-                    overrides_plan=False,
-                )
+                p_state = state_by_id.get(p_id)
+                if p_state is not None and p_state.is_on:
+                    shed_running = True
+                    decisions[idx] = ControlDecision(
+                        appliance_id=p_id,
+                        action=Action.OFF,
+                        target_current=None,
+                        reason=f"Preempted for higher-priority {idle_app.name}",
+                        overrides_plan=False,
+                    )
+                else:
+                    decisions[idx] = ControlDecision(
+                        appliance_id=p_id,
+                        action=Action.IDLE,
+                        target_current=None,
+                        reason=f"Deferred for higher-priority {idle_app.name}",
+                        overrides_plan=False,
+                    )
                 avg_budget += freed
                 instant_budget += freed
                 _LOGGER.debug(
@@ -1819,7 +2014,7 @@ class Optimizer:
             idle_idx = decision_index[idle_id]
             if idle_app.dynamic_current and idle_app.current_entity:
                 phases = max(idle_app.phases, 1)
-                raw_amps = avg_budget / (self.grid_voltage * phases)
+                raw_amps = (avg_budget + budget_offset) / (self.grid_voltage * phases)
                 target_amps = _step_floor(raw_amps, idle_app.current_step)
                 target_amps = max(
                     idle_app.min_current,
@@ -1839,7 +2034,11 @@ class Optimizer:
                     appliance_id=idle_id,
                     action=Action.ON,
                     target_current=None,
-                    reason=f"Preemption: started after shedding lower-priority appliances",
+                    reason=(
+                        "Preemption: started after shedding lower-priority appliances"
+                        if shed_running
+                        else "Preemption: started instead of lower-priority appliances"
+                    ),
                     overrides_plan=False,
                 )
             avg_budget -= power_consumed
@@ -1891,6 +2090,8 @@ class Optimizer:
         - Never shed bypasses_cooldown decisions (deadline must-run)
         - Never shed a dependency while any of its dependents are running
         - Reduce dynamic current before turning off
+        - A dynamic-current appliance that is not on is never started by
+          shed: its start is cancelled (IDLE)
         - Prefer shedding appliances that have met their min_daily_runtime
         - Stop once instant_budget >= OFF_THRESHOLD (-50W)
 
@@ -1903,10 +2104,12 @@ class Optimizer:
             return instant_budget
 
         # Sustained grid import → shed-OFFs bypass the switch_interval cooldown so a
-        # grid-importing charge is stopped promptly. Keyed off the AVERAGED excess (not
+        # grid-importing charge is stopped promptly. Keyed off an AVERAGED excess (not
         # instant) so a transient cloud dip does not trigger it. Only the OFF bypasses;
         # turning the appliance back ON still respects switch_interval, so no flapping.
-        sustained_import_bypass = (
+        # The global average spans the whole history (60 cycles), so it is checked
+        # per appliance over its own window too (see _shed_bypasses_cooldown).
+        global_import = (
             avg_excess is not None and avg_excess < -SHED_COOLDOWN_BYPASS_IMPORT_W
         )
 
@@ -1992,6 +2195,26 @@ class Optimizer:
             # For dynamic current appliances: try reducing current first
             if appliance.dynamic_current and current_decision.action in (Action.ON, Action.SET_CURRENT):
                 state = state_by_id.get(app_id)
+                if state is not None and not state.is_on:
+                    # A stopped car has no current draw to reduce: SET_CURRENT
+                    # on an OFF device is a start. Cancel it and give back the
+                    # power ALLOCATE/PREEMPT debited for it.
+                    if current_decision.target_current:
+                        started_power = (
+                            current_decision.target_current
+                            * self.grid_voltage * max(appliance.phases, 1)
+                        )
+                    else:
+                        started_power = appliance.nominal_power
+                    instant_budget += started_power
+                    decisions[idx] = ControlDecision(
+                        appliance_id=app_id,
+                        action=Action.IDLE,
+                        target_current=None,
+                        reason=f"Shed: start cancelled, insufficient excess (priority {appliance.priority})",
+                        overrides_plan=False,
+                    )
+                    continue
                 new_decision, power_freed = self._shed_dynamic_current(
                     appliance, state, instant_budget,
                 )
@@ -2010,7 +2233,7 @@ class Optimizer:
                 target_current=None,
                 reason=f"Shed: insufficient excess (priority {appliance.priority})",
                 overrides_plan=False,
-                bypasses_cooldown=sustained_import_bypass,
+                bypasses_cooldown=global_import or self._shed_bypasses_cooldown(appliance, state),
             )
             instant_budget += freed_power
             _LOGGER.debug(
@@ -2019,6 +2242,33 @@ class Optimizer:
             )
 
         return instant_budget
+
+    def _shed_bypasses_cooldown(
+        self,
+        appliance: ApplianceConfig,
+        state: ApplianceState | None,
+    ) -> bool:
+        """Whether a shed-OFF of this appliance may skip its switch_interval hold.
+
+        - Sustained import over the appliance's own averaging window (the one
+          ALLOCATE judged its start on), or over SHED_COOLDOWN_BYPASS_WINDOW_S
+          when it has none.
+        - It runs while the battery is below its own min_battery_soc_start:
+          the battery is below the level it was allowed to start at. A restart
+          stays gated by that start gate and restart_interval.
+        """
+        window_avg = self._appliance_avg_excess.get(
+            appliance.id, self._short_window_avg_excess,
+        )
+        if window_avg is not None and window_avg < -SHED_COOLDOWN_BYPASS_IMPORT_W:
+            return True
+        return (
+            appliance.min_battery_soc_start is not None
+            and self._battery_soc is not None
+            and state is not None
+            and state.is_on
+            and self._battery_soc < appliance.min_battery_soc_start
+        )
 
     def _shed_dynamic_current(
         self,

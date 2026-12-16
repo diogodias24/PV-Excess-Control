@@ -7,7 +7,6 @@ and can be adapted to use HA test fixtures later.
 from __future__ import annotations
 
 import asyncio
-import inspect
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -79,6 +78,16 @@ class MockServiceRegistry:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict]] = []
+        self.registered: dict[tuple[str, str], Any] = {}
+
+    def has_service(self, domain: str, service: str) -> bool:
+        return (domain, service) in self.registered
+
+    def async_register(self, domain: str, service: str, handler: Any, **kwargs) -> None:
+        self.registered[(domain, service)] = handler
+
+    def async_remove(self, domain: str, service: str) -> None:
+        self.registered.pop((domain, service), None)
 
     async def async_call(
         self, domain: str, service: str, service_data: dict | None = None, **kwargs
@@ -110,6 +119,10 @@ class MockHassConfig:
     """Minimal mock for hass.config."""
 
     time_zone: str = "UTC"
+    config_dir: str = "/nonexistent-config"
+
+    def path(self, *parts: str) -> str:
+        return "/".join((self.config_dir, *parts))
 
 
 class MockHass:
@@ -219,6 +232,7 @@ def _make_coordinator(
     coord.appliance_battery_assist_min_soc = {}
     coord.appliance_min_daily_runtime = {}
     coord.appliance_max_daily_runtime = {}
+    coord.appliance_min_battery_soc_start = {}
     coord.battery_strategy = entry.data.get(
         CONF_BATTERY_STRATEGY, BatteryStrategy.BALANCED
     )
@@ -1569,6 +1583,9 @@ class TestSetupAndUnload:
             "sensor.load_power": MockState("500"),
         })
         entry = _make_config_entry()
+        unloaders = []
+        entry.async_on_unload.side_effect = unloaders.append
+        entry.async_create_background_task.side_effect = lambda _hass, coro, _name: coro.close()
 
         # Patch the coordinator to avoid real HA DataUpdateCoordinator behavior
         with patch.object(
@@ -1586,12 +1603,11 @@ class TestSetupAndUnload:
         assert isinstance(hass.data[DOMAIN][entry.entry_id], PvExcessCoordinator)
         mock_refresh.assert_awaited_once()
         mock_forward.assert_awaited_once_with(entry, PLATFORMS)
-
-        # Run the unload callbacks as HA would, so the midnight timer does not linger.
-        for call in entry.async_on_unload.call_args_list:
-            result = call.args[0]()
-            if inspect.isawaitable(result):
-                await result
+        for unload in unloaders:
+            if callable(unload):
+                result = unload()
+                if asyncio.iscoroutine(result):
+                    result.close()
 
     @pytest.mark.asyncio
     async def test_async_unload_entry_removes_data(self):

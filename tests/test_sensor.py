@@ -144,7 +144,7 @@ class TestSensorSetup:
         coordinator = _make_coordinator()
 
         hass = MagicMock()
-        hass.data = {DOMAIN: {"test_entry_123": coordinator}}
+        hass.data = {DOMAIN: {"test_entry_123": coordinator, "test_entry_123_trip": MagicMock()}}
 
         config_entry = MagicMock()
         config_entry.entry_id = "test_entry_123"
@@ -157,8 +157,8 @@ class TestSensorSetup:
 
         await async_setup_entry(hass, config_entry, capture)
 
-        # System sensors: excess_power, plan_confidence
-        assert len(added_entities) == 2
+        # System sensors: excess_power, plan_confidence, plus the 3 trip planner sensors
+        assert len(added_entities) == 5
         names = [e._attr_name for e in added_entities]
         assert "Excess Power" in names
         assert "Plan Confidence" in names
@@ -169,7 +169,7 @@ class TestSensorSetup:
         coordinator = _make_coordinator()
 
         hass = MagicMock()
-        hass.data = {DOMAIN: {"test_entry_123": coordinator}}
+        hass.data = {DOMAIN: {"test_entry_123": coordinator, "test_entry_123_trip": MagicMock()}}
 
         config_entry = MagicMock()
         config_entry.entry_id = "test_entry_123"
@@ -185,8 +185,8 @@ class TestSensorSetup:
 
         await async_setup_entry(hass, config_entry, capture)
 
-        # 2 system + 5 per appliance * 2 appliances = 12
-        assert len(added_entities) == 12
+        # 2 system + 3 trip planner + 5 per appliance * 2 appliances = 15
+        assert len(added_entities) == 15
 
     @pytest.mark.asyncio
     async def test_appliance_sensor_names_use_appliance_name(self):
@@ -194,7 +194,7 @@ class TestSensorSetup:
         coordinator = _make_coordinator()
 
         hass = MagicMock()
-        hass.data = {DOMAIN: {"test_entry_123": coordinator}}
+        hass.data = {DOMAIN: {"test_entry_123": coordinator, "test_entry_123_trip": MagicMock()}}
 
         config_entry = MagicMock()
         config_entry.entry_id = "test_entry_123"

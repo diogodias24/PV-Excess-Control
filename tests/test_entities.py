@@ -892,10 +892,11 @@ class TestNumberEntities:
         assert max_call_kwargs["data"]["max_daily_runtime"] == 60
 
     @pytest.mark.asyncio
-    async def test_async_setup_entry_adds_five_entities_per_subentry(self):
-        """async_setup_entry adds priority, min, max, switch, and restart interval entities per subentry."""
+    async def test_async_setup_entry_adds_six_entities_per_subentry(self):
+        """async_setup_entry adds priority, min, max, switch, restart interval and start-SoC entities per subentry."""
         from custom_components.pv_excess_control.number import (
             ApplianceMaxDailyRuntimeNumber,
+            ApplianceMinBatterySocStartNumber,
             ApplianceMinDailyRuntimeNumber,
             AppliancePriorityNumber,
             ApplianceRestartIntervalNumber,
@@ -925,7 +926,8 @@ class TestNumberEntities:
         assert ApplianceMaxDailyRuntimeNumber in classes
         assert ApplianceSwitchIntervalNumber in classes
         assert ApplianceRestartIntervalNumber in classes
-        assert len(added) == 5
+        assert ApplianceMinBatterySocStartNumber in classes
+        assert len(added) == 6
 
 
 # ---------------------------------------------------------------------------
@@ -1229,16 +1231,17 @@ class TestApplianceSwitchIntervalNumber:
         intervals = [e for e in added if isinstance(e, ApplianceSwitchIntervalNumber)]
         assert len(intervals) == 2
         assert {e._appliance_id for e in intervals} == {"app_1", "app_2"}
-        assert len(added) == 10
+        assert len(added) == 12
 
 
     @pytest.mark.asyncio
-    async def test_async_setup_entry_adds_five_entities_per_subentry(self):
-        """async_setup_entry adds priority, min, max, and switch_interval entities for each subentry."""
+    async def test_async_setup_entry_adds_six_entities_per_subentry(self):
+        """async_setup_entry adds the six per-appliance number entities for each subentry."""
         from custom_components.pv_excess_control.number import (
             ApplianceSwitchIntervalNumber,
             ApplianceRestartIntervalNumber,
             ApplianceMaxDailyRuntimeNumber,
+            ApplianceMinBatterySocStartNumber,
             ApplianceMinDailyRuntimeNumber,
             AppliancePriorityNumber,
             async_setup_entry,
@@ -1266,7 +1269,8 @@ class TestApplianceSwitchIntervalNumber:
         assert ApplianceMaxDailyRuntimeNumber in classes
         assert ApplianceSwitchIntervalNumber in classes
         assert ApplianceRestartIntervalNumber in classes
-        assert len(added) == 5
+        assert ApplianceMinBatterySocStartNumber in classes
+        assert len(added) == 6
 
 
 class TestApplianceRestartIntervalNumber:

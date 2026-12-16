@@ -30,6 +30,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONF_APPLIANCE_NAME, DOMAIN, MANUFACTURER
 from .coordinator import PvExcessCoordinator
+from .trip_coordinator import TripCoordinator, TripSnapshot
 from .models import BatteryDischargeAction
 from .status_formatter import FormattedStatus, format_status
 
@@ -48,6 +49,14 @@ async def async_setup_entry(
         PvExcessPowerSensor(coordinator),
         PvPlanConfidenceSensor(coordinator),
     ]
+
+    # Trip planner sensors (shadow mode: they expose the plan, nothing writes it)
+    trip: TripCoordinator = hass.data[DOMAIN][f"{config_entry.entry_id}_trip"]
+    entities.extend([
+        TripNightTargetSensor(trip),
+        TripPlannedGridKwhSensor(trip),
+        TripPlannedSolarKwhSensor(trip),
+    ])
 
     # Per-appliance sensors from subentries
     subentries = getattr(config_entry, "subentries", {})
@@ -454,3 +463,106 @@ class PvApplianceStatusSensor(PvApplianceBaseSensor):
             "current_deferred": fs.current_deferred,
             "current_deferred_seconds": fs.current_deferred_seconds,
         }
+
+
+# ---------------------------------------------------------------------------
+# Trip planner sensors
+# ---------------------------------------------------------------------------
+
+
+class TripBaseSensor(CoordinatorEntity[TripCoordinator], SensorEntity):
+    """Base class of the trip planner sensors: numbers and times only, never titles or places."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: TripCoordinator, unique_id_suffix: str, name: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.config_entry.entry_id}_{unique_id_suffix}"
+        self._attr_name = name
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.coordinator.config_entry.entry_id)},
+            name="PV Excess Control",
+            manufacturer=MANUFACTURER,
+        )
+
+    @property
+    def _snapshot(self) -> TripSnapshot:
+        return self.coordinator.data
+
+
+class TripNightTargetSensor(TripBaseSensor):
+    """Tonight's night charge target in percent; unknown when there is no plan (shadow mode: nothing is written)."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _unrecorded_attributes = frozenset({"days", "per_day", "warnings"})
+
+    def __init__(self, coordinator: TripCoordinator) -> None:
+        super().__init__(coordinator, "trip_night_target", "Trip night target")
+
+    @property
+    def native_value(self) -> float | None:
+        return self._snapshot.target
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        snap = self._snapshot
+        result = snap.result if snap.has_plan else None
+        estimate = None if result is None or result.estimate_pct is None else round(result.estimate_pct, 1)
+        return {
+            "km": None if result is None else round(snap.km or 0.0, 1),
+            "kwh": None if result is None else round(snap.kwh or 0.0, 2),
+            "solar_credit_kwh": None if result is None else round(result.credit_kwh, 2),
+            "solar_credit_pct": None if result is None else round(result.credit, 1),
+            "floor_pct": None if result is None else result.floor,
+            "trips_need_pct": None if result is None else result.trips_need_pct,
+            "per_day": list(snap.summary),
+            "days": list(snap.days),
+            "status": snap.status,
+            "warnings": list(snap.warnings),
+            "computed_at": snap.computed_at.isoformat() if snap.computed_at else None,
+            "plan_date": snap.plan_date.isoformat() if snap.plan_date else None,
+            "estimate_0800_pct": estimate,
+            "car_limit_pct": None if result is None else result.car_limit_pct,
+            **snap.inputs,
+        }
+
+
+class _TripPlannedKwhSensor(TripBaseSensor):
+    """Planned kWh of the first planned day; unavailable (never 0) when there is no plan."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _field = "grid_kwh"
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._snapshot.has_plan
+
+    @property
+    def native_value(self) -> float | None:
+        snap = self._snapshot
+        if not snap.has_plan or not snap.result or not snap.result.per_day:
+            return None
+        return round(getattr(snap.result.per_day[0], self._field), 2)
+
+
+class TripPlannedGridKwhSensor(_TripPlannedKwhSensor):
+    """Grid energy the plan charges into the car tonight."""
+
+    _field = "grid_kwh"
+
+    def __init__(self, coordinator: TripCoordinator) -> None:
+        super().__init__(coordinator, "trip_planned_grid_kwh_tonight", "Trip planned grid kWh tonight")
+
+
+class TripPlannedSolarKwhSensor(_TripPlannedKwhSensor):
+    """Solar energy the plan expects to charge into the car tomorrow."""
+
+    _field = "solar_kwh"
+
+    def __init__(self, coordinator: TripCoordinator) -> None:
+        super().__init__(coordinator, "trip_planned_solar_kwh_tomorrow", "Trip planned solar kWh tomorrow")

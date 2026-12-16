@@ -14,13 +14,15 @@ import dataclasses
 import logging
 import math
 import time as _time
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import Event, HomeAssistant
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_BATTERY_ASSIST_APPLIANCES,
@@ -145,7 +147,7 @@ from .const import (
 )
 from .energy import create_tariff_provider
 from .forecast import create_forecast_provider
-from .helpers import parse_ev_charging
+from .helpers import clamp_to_entity_range, parse_ev_charging
 from .models import (
     Action,
     ApplianceConfig,
@@ -161,12 +163,16 @@ from .models import (
     TariffInfo,
 )
 from .analytics import AnalyticsTracker
+from .daily_counters import STORAGE_VERSION, DailyCounters, build_payload, parse_payload
 from .inverter_control import InverterGridChargeController
 from .notifications import NotificationManager
 from .optimizer import Optimizer
 from .planner import Planner
 
 _LOGGER = logging.getLogger(__name__)
+
+# Seconds a daily-counter write is debounced; bounds the loss on a hard crash.
+DAILY_SAVE_DELAY = 60
 
 _OFF_STATES = {"off", "false", "False", "0"}
 _UNAVAILABLE_STATES = {STATE_UNAVAILABLE, STATE_UNKNOWN, "none", ""}
@@ -279,6 +285,13 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     config_entry: ConfigEntry
 
+    # Daily-counter persistence. Class-level defaults keep instances built
+    # without __init__ (unit-test factories) working with persistence off.
+    _daily_store: Store | None = None
+    _counters_date: date | None = None
+    _daily_save_pending: bool = False
+    _last_saved_payload: dict[str, Any] | None = None
+
     def __init__(self, hass: HomeAssistant, config_entry: ConfigEntry) -> None:
         """Initialize the coordinator."""
         controller_interval = config_entry.data.get(
@@ -374,6 +387,9 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.appliance_priorities: dict[str, int] = {}
         self.appliance_min_daily_runtime: dict[str, int | None] = {}
         self.appliance_max_daily_runtime: dict[str, int | None] = {}
+        # Runtime override of the start gate (number entity). Missing key =
+        # use subentry.data; None = gate off.
+        self.appliance_min_battery_soc_start: dict[str, float | None] = {}
         self.appliance_switch_intervals: dict[str, int] = {}
         self.appliance_restart_intervals: dict[str, int | None] = {}
 
@@ -389,6 +405,8 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.appliance_min_daily_runtime[subentry_id] = d[CONF_MIN_DAILY_RUNTIME]
             if CONF_MAX_DAILY_RUNTIME in d:
                 self.appliance_max_daily_runtime[subentry_id] = d[CONF_MAX_DAILY_RUNTIME]
+            if CONF_MIN_BATTERY_SOC_START in d:
+                self.appliance_min_battery_soc_start[subentry_id] = d[CONF_MIN_BATTERY_SOC_START]
             saved_interval = d.get(CONF_SWITCH_INTERVAL, DEFAULT_SWITCH_INTERVAL)
             # Clamp to minimum of 5s to protect against legacy configs that may have stored 0
             self.appliance_switch_intervals[subentry_id] = int(max(5, saved_interval))
@@ -494,6 +512,8 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             self._forecast_provider = None
 
+        self._counters_date = dt_util.now().date()
+
         _LOGGER.info(
             "PV Excess Control initialized: inverter=%s, voltage=%sV, "
             "tariff=%s, forecast=%s, controller_interval=%ss, planner_interval=%ss",
@@ -504,6 +524,104 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             controller_interval,
             self._planner_interval,
         )
+
+    # ------------------------------------------------------------------
+    # Daily-counter persistence
+    # ------------------------------------------------------------------
+
+    async def _async_setup(self) -> None:
+        """Restore today's counters before the first refresh."""
+        await self.async_restore_daily_counters()
+        if self._daily_store is not None:
+            self.config_entry.async_on_unload(
+                self.hass.bus.async_listen_once(
+                    EVENT_HOMEASSISTANT_STOP, self._async_save_on_stop
+                )
+            )
+
+    async def _async_save_on_stop(self, _event: Event) -> None:
+        await self.async_save_daily_counters()
+
+    async def async_restore_daily_counters(self) -> None:
+        """Seed runtime, energy and activations from the store.
+
+        A missing, corrupt or stale-dated store leaves everything at zero.
+        """
+        today = dt_util.now().date()
+        self._counters_date = today
+        try:
+            if self._daily_store is None:
+                self._daily_store = Store(
+                    self.hass,
+                    STORAGE_VERSION,
+                    f"{DOMAIN}.{self.config_entry.entry_id}.daily_counters",
+                )
+            raw = await self._daily_store.async_load()
+        except Exception:  # noqa: BLE001 - a bad store must never block setup
+            _LOGGER.warning(
+                "Could not read stored daily counters; starting from zero", exc_info=True
+            )
+            return
+        subentries = getattr(self.config_entry, "subentries", {})
+        restored = parse_payload(raw, today, set(subentries))
+        for appliance_id, c in restored.items():
+            self.appliance_states[appliance_id] = ApplianceState(
+                appliance_id=appliance_id,
+                is_on=False,
+                current_power=0.0,
+                current_amperage=None,
+                runtime_today=timedelta(seconds=c.runtime_seconds),
+                energy_today=c.energy_kwh,
+                last_state_change=None,
+                ev_connected=None,
+                activations_today=c.activations,
+            )
+            self._activations_today[appliance_id] = c.activations
+        self._last_saved_payload = self._daily_payload()
+        if restored:
+            _LOGGER.info(
+                "Restored daily counters for %d appliance(s) from %s", len(restored), today
+            )
+
+    def _daily_payload(self) -> dict[str, Any]:
+        """Snapshot of the daily counters, as stored."""
+        counters: dict[str, DailyCounters] = {}
+        for appliance_id, state in self.appliance_states.items():
+            counters[appliance_id] = DailyCounters(
+                runtime_seconds=state.runtime_today.total_seconds(),
+                energy_kwh=state.energy_today,
+                activations=self._activations_today.get(
+                    appliance_id, state.activations_today
+                ),
+            )
+        day = self._counters_date or dt_util.now().date()
+        return build_payload(day, counters)
+
+    def _daily_payload_for_save(self) -> dict[str, Any]:
+        self._daily_save_pending = False
+        payload = self._daily_payload()
+        self._last_saved_payload = payload
+        return payload
+
+    def _schedule_daily_save(self, *, force: bool = False) -> None:
+        """Arm a debounced write unless one is pending or nothing changed."""
+        store = self._daily_store
+        if store is None or self._daily_save_pending:
+            return
+        if not force and self._daily_payload() == self._last_saved_payload:
+            return
+        self._daily_save_pending = True
+        store.async_delay_save(self._daily_payload_for_save, DAILY_SAVE_DELAY)
+
+    async def async_save_daily_counters(self) -> None:
+        """Write the counters now (unload, shutdown)."""
+        store = self._daily_store
+        if store is None:
+            return
+        self._daily_save_pending = False
+        payload = self._daily_payload()
+        self._last_saved_payload = payload
+        await store.async_save(payload)
 
     # ------------------------------------------------------------------
     # Inverter grid-charge helpers (Task 10 plumbing)
@@ -654,6 +772,8 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 new_last_change[key] = self._last_state_change[key]
         self._last_state_change = new_last_change
         self._activations_today.clear()
+        self._counters_date = dt_util.now().date()
+        self._schedule_daily_save(force=True)
         self.analytics.reset_daily()
         _LOGGER.info("Midnight reset: cleared daily runtime, energy, activations, and analytics counters (ON appliances keep switch interval protection)")
 
@@ -819,6 +939,8 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 battery_protection_active=self._battery_soc_protection_active,
                 force_charge=self.force_charge,
                 auto_grid_charge_engaged=self._grid_charge_engaged,
+                battery_soc_configured=bool(self.config_entry.data.get(CONF_BATTERY_SOC)),
+                controller_interval=self.update_interval.total_seconds(),
             )
         except Exception as err:
             _LOGGER.error("Optimizer error: %s", err)
@@ -1094,6 +1216,15 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # Appliance configuration
     # ------------------------------------------------------------------
 
+    def _min_battery_soc_start(self, subentry_id: str, sub_data: Any) -> float | None:
+        """Start-gate threshold: runtime dict first, then subentry.data; None and 0 mean gate off."""
+        value = self.appliance_min_battery_soc_start.get(
+            subentry_id, sub_data.get(CONF_MIN_BATTERY_SOC_START)
+        )
+        if value is None or value <= 0:
+            return None
+        return value
+
     def _get_appliance_configs(self) -> list[ApplianceConfig]:
         """Convert config entry subentries to ApplianceConfig list."""
         configs: list[ApplianceConfig] = []
@@ -1176,7 +1307,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 schedule_deadline=_parse_time_string(deadline_str),
                 start_after=_parse_time_string(sub_data.get(CONF_START_AFTER)),
                 end_before=_parse_time_string(sub_data.get(CONF_END_BEFORE)),
-                min_battery_soc_start=sub_data.get(CONF_MIN_BATTERY_SOC_START),
+                min_battery_soc_start=self._min_battery_soc_start(subentry_id, sub_data),
                 switch_interval=switch_interval,
                 restart_interval=sub_data.get(CONF_RESTART_INTERVAL),
                 allow_grid_supplement=sub_data.get(CONF_ALLOW_GRID_SUPPLEMENT, False),
@@ -1238,6 +1369,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.appliance_priorities,
             self.appliance_min_daily_runtime,
             self.appliance_max_daily_runtime,
+            self.appliance_min_battery_soc_start,
         ):
             stale = [k for k in d if k not in active_ids]
             for k in stale:
@@ -1399,6 +1531,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
 
         self.appliance_states = states
+        self._schedule_daily_save()
         return states
 
     # ------------------------------------------------------------------
@@ -1950,6 +2083,10 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             target_value = default_value
 
+        # A per-appliance override (e.g. 12000 W = 12.0 kW) can exceed the
+        # entity's own range, which number.set_value rejects on every cycle.
+        target_value = self._clamp_discharge_target(discharge_entity, target_value)
+
         # Skip the service call if the target value hasn't changed
         if target_value == self._last_discharge_limit:
             return
@@ -2001,6 +2138,23 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if unit in ("kw", "kilowatt", "kilowatts"):
             return watts / 1000.0
         return watts
+
+    def _clamp_discharge_target(self, discharge_entity: str, value: float) -> float:
+        """Clamp the write into the entity's own min/max (fallback 0-10 kW)."""
+        state = self.hass.states.get(discharge_entity)
+        if state is None:
+            return value
+        unit = str(state.attributes.get("unit_of_measurement") or "").strip().lower()
+        fallback = (0.0, 10.0) if unit in ("kw", "kilowatt", "kilowatts") else None
+        clamped = clamp_to_entity_range(
+            value, state.attributes.get("min"), state.attributes.get("max"), fallback,
+        )
+        if clamped != value:
+            _LOGGER.debug(
+                "Battery discharge target %s clamped to %s (range of %s)",
+                value, clamped, discharge_entity,
+            )
+        return clamped
 
     def _discharge_entity_max(self, discharge_entity: str) -> float | None:
         """Read the discharge-limit entity's ``max`` attribute as a restore fallback.
@@ -2092,7 +2246,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             schedule_deadline=_parse_time_string(deadline_str),
             start_after=_parse_time_string(sub_data.get(CONF_START_AFTER)),
             end_before=_parse_time_string(sub_data.get(CONF_END_BEFORE)),
-            min_battery_soc_start=sub_data.get(CONF_MIN_BATTERY_SOC_START),
+            min_battery_soc_start=self._min_battery_soc_start(appliance_id, sub_data),
             switch_interval=int(max(
                 5, sub_data.get(CONF_SWITCH_INTERVAL, DEFAULT_SWITCH_INTERVAL)
             )),

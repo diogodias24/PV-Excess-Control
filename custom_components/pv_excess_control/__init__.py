@@ -5,11 +5,19 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.event import async_track_time_change
 
-from .const import CONF_BATTERY_ASSIST_APPLIANCES, CONF_BATTERY_STRATEGY, DOMAIN
+from .const import (
+    CONF_BATTERY_ASSIST_APPLIANCES,
+    CONF_BATTERY_STRATEGY,
+    DOMAIN,
+    SERVICE_TRIP_PLAN_REFRESH,
+    TRIP_COMPUTE_HOUR,
+    TRIP_COMPUTE_MINUTE,
+)
 from .coordinator import PvExcessCoordinator
+from .trip_coordinator import TripCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,6 +73,18 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
     await hass.config_entries.async_reload(entry.entry_id)
 
 
+def trip_key(entry_id: str) -> str:
+    """hass.data key of the trip planner coordinator of a config entry."""
+    return f"{entry_id}_trip"
+
+
+async def _async_trip_plan_refresh(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Recompute the trip plan of every entry now."""
+    for value in list(hass.data.get(DOMAIN, {}).values()):
+        if isinstance(value, TripCoordinator):
+            await value.async_refresh()
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up PV Excess Control from a config entry."""
     coordinator = PvExcessCoordinator(hass, entry)
@@ -98,7 +118,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async_track_time_change(hass, _midnight_reset, hour=0, minute=0, second=0)
     )
 
+    # Trip planner: computes at 20:55 and on the service, exposes sensors only (writes nothing)
+    trip = TripCoordinator(hass, entry, coordinator)
+    hass.data[DOMAIN][trip_key(entry.entry_id)] = trip
+
+    async def _trip_timer(now):
+        await trip.async_refresh()
+
+    entry.async_on_unload(
+        async_track_time_change(hass, _trip_timer, hour=TRIP_COMPUTE_HOUR, minute=TRIP_COMPUTE_MINUTE, second=0)
+    )
+    if not hass.services.has_service(DOMAIN, SERVICE_TRIP_PLAN_REFRESH):
+        async def _handle_refresh(call: ServiceCall) -> None:
+            await _async_trip_plan_refresh(hass, call)
+
+        hass.services.async_register(DOMAIN, SERVICE_TRIP_PLAN_REFRESH, _handle_refresh)
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(trip.async_stop_retry)
+    entry.async_create_background_task(hass, trip.async_first_plan(), f"{DOMAIN}_trip_first_plan")
 
     return True
 
@@ -107,7 +145,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        coordinator = hass.data[DOMAIN].get(entry.entry_id)
+        if coordinator is not None:
+            await coordinator.async_save_daily_counters()
         hass.data[DOMAIN].pop(entry.entry_id, None)
+        hass.data[DOMAIN].pop(trip_key(entry.entry_id), None)
+        if not any(isinstance(v, TripCoordinator) for v in hass.data[DOMAIN].values()):
+            hass.services.async_remove(DOMAIN, SERVICE_TRIP_PLAN_REFRESH)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_config_snapshot", None)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_subentry_count", None)
 

@@ -21,6 +21,7 @@ from .const import (
     MAX_BATTERY_ASSIST_SHARE,
     CONF_MIN_DAILY_RUNTIME,
     CONF_MAX_DAILY_RUNTIME,
+    CONF_MIN_BATTERY_SOC_START,
     CONF_RESTART_INTERVAL,
     CONF_SWITCH_INTERVAL,
     DOMAIN,
@@ -53,6 +54,7 @@ async def async_setup_entry(
         entities.append(ApplianceMaxDailyRuntimeNumber(coordinator, subentry_id, appliance_name))
         entities.append(ApplianceSwitchIntervalNumber(coordinator, subentry_id, appliance_name))
         entities.append(ApplianceRestartIntervalNumber(coordinator, subentry_id, appliance_name))
+        entities.append(ApplianceMinBatterySocStartNumber(coordinator, subentry_id, appliance_name))
         if subentry.data.get(CONF_DYNAMIC_CURRENT, False):
             entities.append(BatteryAssistMaxShareNumber(coordinator, subentry_id, appliance_name))
             entities.append(BatteryAssistMinSocNumber(coordinator, subentry_id, appliance_name))
@@ -571,3 +573,71 @@ class BatteryAssistMinSocNumber(_BatteryAssistNumber):
         seed = self._clamp(seed)
         self._store[self._appliance_id] = seed
         await self._persist_to_subentry(seed)
+
+
+class ApplianceMinBatterySocStartNumber(CoordinatorEntity[PvExcessCoordinator], NumberEntity):
+    """Home-battery SoC (%) the appliance waits for before it may start.
+
+    Runtime twin of the subentry's "Min Battery SoC to Start", so an
+    automation or the owner can move it without a reload. 0 = gate off.
+    Only blocks OFF->ON; a running appliance is never stopped by it.
+    Writes persist to the subentry, which does not trigger a reload.
+    """
+
+    _attr_has_entity_name = True
+    _attr_native_min_value = 0.0
+    _attr_native_max_value = 100.0
+    _attr_native_step = 1.0
+    _attr_native_unit_of_measurement = "%"
+    _attr_mode = NumberMode.BOX
+    _attr_icon = "mdi:battery-arrow-up-outline"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        coordinator: PvExcessCoordinator,
+        appliance_id: str,
+        appliance_name: str,
+    ) -> None:
+        super().__init__(coordinator)
+        self._appliance_id = appliance_id
+        self._attr_name = f"{appliance_name} Min Battery SoC to Start"
+        self._attr_unique_id = (
+            f"{coordinator.config_entry.entry_id}_{appliance_id}_min_battery_soc_start"
+        )
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.coordinator.config_entry.entry_id)},
+            name="PV Excess Control",
+            manufacturer=MANUFACTURER,
+        )
+
+    @property
+    def native_value(self) -> float:
+        runtime = self.coordinator.appliance_min_battery_soc_start
+        if self._appliance_id in runtime:
+            raw = runtime[self._appliance_id]
+        else:
+            subentries = getattr(self.coordinator.config_entry, "subentries", {}) or {}
+            subentry = subentries.get(self._appliance_id)
+            raw = subentry.data.get(CONF_MIN_BATTERY_SOC_START) if subentry else None
+        return 0.0 if raw is None else float(raw)
+
+    async def async_set_native_value(self, value: float) -> None:
+        clamped = max(0.0, min(float(value), 100.0))
+        new_value: float | None = None if clamped == 0 else clamped
+        self.coordinator.appliance_min_battery_soc_start[self._appliance_id] = new_value
+        subentries = getattr(self.coordinator.config_entry, "subentries", None) or {}
+        subentry = subentries.get(self._appliance_id)
+        if subentry is not None:
+            new_data = dict(subentry.data)
+            if new_value is None:
+                new_data.pop(CONF_MIN_BATTERY_SOC_START, None)
+            else:
+                new_data[CONF_MIN_BATTERY_SOC_START] = new_value
+            self.hass.config_entries.async_update_subentry(
+                self.coordinator.config_entry, subentry, data=new_data
+            )
+        self.async_write_ha_state()

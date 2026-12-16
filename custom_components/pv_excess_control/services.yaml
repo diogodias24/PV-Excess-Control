@@ -1,0 +1,3 @@
+trip_plan_refresh:
+  name: Refresh trip plan
+  description: Recompute tonight's trip plan now (it also runs at 20:55). Only the trip sensors change; nothing is written.

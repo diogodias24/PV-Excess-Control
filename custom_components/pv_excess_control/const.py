@@ -27,6 +27,10 @@ DEFAULT_NOT_DRAWING_THRESHOLD_W = 50.0
 # Stops a grid-importing charge promptly without trading away flap protection. Using the
 # averaged excess (not instantaneous) means a transient cloud dip does not trigger it.
 SHED_COOLDOWN_BYPASS_IMPORT_W = 200.0  # W of sustained import before a shed-OFF acts immediately
+# "Sustained" is judged over the appliance's own averaging_window, or over this window
+# (seconds, same entry conversion as averaging_window) when it has none. The global
+# average spans the whole history (60 cycles), far too long to notice import in time.
+SHED_COOLDOWN_BYPASS_WINDOW_S = 120
 
 # Limits
 MIN_PRIORITY = 1
@@ -256,3 +260,12 @@ DEFAULT_PV_DROP_THRESHOLD_W = 2000  # watts; reduce EV current if PV drops by th
 # fires. Filters transient cloud dips so the brake doesn't slam dynamic-current
 # appliances to minimum on a single-sample blip.
 SAFETY_BRAKE_PV_DROP_MIN_SAMPLES = 2
+
+# Trip planner (night charge target from calendar trips and the solar forecast)
+CONF_TRIP_CALENDAR = "trip_calendar_entity"
+CONF_TRIP_WAZE_ENTRY = "trip_waze_entry_id"
+CONF_TRIP_ORIGIN = "trip_origin_entity"
+DEFAULT_TRIP_ORIGIN = "zone.home"
+SERVICE_TRIP_PLAN_REFRESH = "trip_plan_refresh"
+TRIP_COMPUTE_HOUR = 20
+TRIP_COMPUTE_MINUTE = 55

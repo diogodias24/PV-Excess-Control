@@ -130,7 +130,10 @@
           "notification_service": "Notification Service",
           "notify_appliance_on": "Notify Appliance On",
           "notify_appliance_off": "Notify Appliance Off",
-          "notify_daily_summary": "Notify Daily Summary"
+          "notify_daily_summary": "Notify Daily Summary",
+          "trip_calendar_entity": "Trip planner calendar",
+          "trip_waze_entry_id": "Trip planner Waze Travel Time entry",
+          "trip_origin_entity": "Trip planner home origin"
         },
         "data_description": {
           "export_limit": "Maximum power allowed to export to the grid (0 = no limit).",
@@ -142,7 +145,10 @@
           "notification_service": "HA notification service target (e.g., notify.mobile_app_phone)",
           "notify_appliance_on": "Send a notification when an appliance is turned on by the integration.",
           "notify_appliance_off": "Send a notification when an appliance is turned off by the integration.",
-          "notify_daily_summary": "Send a daily summary notification at midnight with energy stats."
+          "notify_daily_summary": "Send a daily summary notification at midnight with energy stats.",
+          "trip_calendar_entity": "Calendar the night-charge trip planner reads for the next 7 days. Leave empty to switch the planner off.",
+          "trip_waze_entry_id": "Waze Travel Time entry used for route distances. Without it, distances are straight-line estimates.",
+          "trip_origin_entity": "Entity with the home position (zone, tracker or person). Default: zone.home."
         }
       }
     },
@@ -534,7 +540,10 @@
           "notification_service": "Notification Service",
           "notify_appliance_on": "Notify Appliance On",
           "notify_appliance_off": "Notify Appliance Off",
-          "notify_daily_summary": "Notify Daily Summary"
+          "notify_daily_summary": "Notify Daily Summary",
+          "trip_calendar_entity": "Trip planner calendar",
+          "trip_waze_entry_id": "Trip planner Waze Travel Time entry",
+          "trip_origin_entity": "Trip planner home origin"
         },
         "data_description": {
           "export_limit": "Maximum power allowed to export to the grid (0 = no limit).",
@@ -546,7 +555,10 @@
           "notification_service": "HA notification service target (e.g., notify.mobile_app_phone)",
           "notify_appliance_on": "Send a notification when an appliance is turned on by the integration.",
           "notify_appliance_off": "Send a notification when an appliance is turned off by the integration.",
-          "notify_daily_summary": "Send a daily summary notification at midnight with energy stats."
+          "notify_daily_summary": "Send a daily summary notification at midnight with energy stats.",
+          "trip_calendar_entity": "Calendar the night-charge trip planner reads for the next 7 days. Leave empty to switch the planner off.",
+          "trip_waze_entry_id": "Waze Travel Time entry used for route distances. Without it, distances are straight-line estimates.",
+          "trip_origin_entity": "Entity with the home position (zone, tracker or person). Default: zone.home."
         }
       }
     },
@@ -577,6 +589,12 @@
       "battery_assist": {
         "name": "Battery Assist"
       }
+    }
+  },
+  "services": {
+    "trip_plan_refresh": {
+      "name": "Refresh trip plan",
+      "description": "Recompute the night-charge trip plan now (it also runs daily at 20:55)."
     }
   }
 }

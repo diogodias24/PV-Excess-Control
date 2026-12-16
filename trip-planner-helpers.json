@@ -1,0 +1,21 @@
+{
+  "how": "Create this helper in Home Assistant (Settings > Devices & services > Helpers > Number). Optional: without it the planner uses 2.",
+  "create": [
+    {
+      "type": "input_number/create",
+      "name": "Trip planner horizon min days",
+      "min": 1,
+      "max": 7,
+      "step": 1,
+      "mode": "box",
+      "icon": "mdi:calendar-range"
+    }
+  ],
+  "set_after_create": [
+    {
+      "service": "input_number.set_value",
+      "entity_id": "input_number.trip_planner_horizon_min_days",
+      "value": 2
+    }
+  ]
+}

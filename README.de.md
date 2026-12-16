@@ -24,6 +24,12 @@ Was dieser Fork ergänzt:
 - **Neustart-Intervall:** Eine eigene Wartezeit für das Wiedereinschalten eines Geräts, damit Abschalt- und Wiedereinschaltsperre getrennt eingestellt werden können.
 - **Batterie-SoC-Hysterese:** Nachdem der Mindest-SoC-Schutz ausgelöst hat, muss sich die Batterie um einen einstellbaren Wert erholen, bevor Geräte wieder erlaubt werden.
 - **Start-Schwelle pro Gerät:** Ein optionaler Mindest-Batterie-SoC, den ein Gerät zum Starten braucht.
+- **Tageszähler überstehen Neustarts:** Laufzeit, Energie und Aktivierungen pro Gerät werden gespeichert und am selben Tag wiederhergestellt. Siehe [ADR 0003](docs/adr/0003-persist-daily-counters.md) (auf Englisch).
+- **Strengere Startbedingungen:** Nichts startet, solange der Batterie-SoC oder der Überschusswert nicht verfügbar ist, und eine Verdrängung startet ein Gerät nur, wenn wirklich etwas abgeschaltet wurde.
+- **Schnelleres Abschalten bei anhaltendem Netzbezug:** Ein Abschalten wegen fehlendem Überschuss überspringt das Schaltintervall, wenn das eigene Mittelungsfenster des Geräts anhaltenden Bezug zeigt oder die Batterie unter der Start-Schwelle liegt.
+- **Mittelungsfenster in Echtzeit:** Die Fenster folgen dem eingestellten Regelintervall, statt 30 s anzunehmen.
+- **Start-Schwelle als Zahlen-Entität:** `Min Battery SoC to Start` kann ohne Neuladen von einer Automation geändert werden.
+- **Fahrtenplaner (optional, standardmäßig aus):** Plant ein nächtliches Ladeziel aus Kalenderfahrten und der Solarprognose. Siehe [Trip planner](docs/features/trip-planner.md) (auf Englisch).
 - **E-Auto-Schutzfunktionen:** Ein „lädt nicht"-Schutz, eine Zuhause-Bedingung und die Option, den Ziel-SoC des Autos aus einer Entität zu übernehmen.
 - **Abhängigkeiten:** Ein fehlender Statuswert gilt nicht mehr als „Abhängigkeit aus".
 

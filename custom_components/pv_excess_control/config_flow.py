@@ -21,6 +21,8 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     BooleanSelector,
+    ConfigEntrySelector,
+    ConfigEntrySelectorConfig,
     EntitySelector,
     EntitySelectorConfig,
     NumberSelector,
@@ -119,6 +121,10 @@ from .const import (
     CONF_NOTIFY_APPLIANCE_OFF,
     CONF_NOTIFY_APPLIANCE_ON,
     CONF_NOTIFY_DAILY_SUMMARY,
+    CONF_TRIP_CALENDAR,
+    CONF_TRIP_ORIGIN,
+    CONF_TRIP_WAZE_ENTRY,
+    DEFAULT_TRIP_ORIGIN,
     CONF_OFF_THRESHOLD,
     CONF_ON_ONLY,
     CONF_ON_THRESHOLD,
@@ -1013,6 +1019,18 @@ def _settings_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
                 CONF_NOTIFY_DAILY_SUMMARY,
                 default=d.get(CONF_NOTIFY_DAILY_SUMMARY, True),
             ): BooleanSelector(),
+            vol.Optional(
+                CONF_TRIP_CALENDAR,
+                description={"suggested_value": d.get(CONF_TRIP_CALENDAR)},
+            ): EntitySelector(EntitySelectorConfig(domain="calendar")),
+            vol.Optional(
+                CONF_TRIP_WAZE_ENTRY,
+                description={"suggested_value": d.get(CONF_TRIP_WAZE_ENTRY)},
+            ): ConfigEntrySelector(ConfigEntrySelectorConfig(integration="waze_travel_time")),
+            vol.Optional(
+                CONF_TRIP_ORIGIN,
+                default=d.get(CONF_TRIP_ORIGIN, DEFAULT_TRIP_ORIGIN),
+            ): EntitySelector(EntitySelectorConfig(domain=["zone", "device_tracker", "person"])),
         }
     )
 
@@ -1523,6 +1541,9 @@ class PvExcessControlOptionsFlow(config_entries.OptionsFlow):
             # Clean optional settings keys not present in user_input
             if CONF_NOTIFICATION_SERVICE not in user_input:
                 self.data.pop(CONF_NOTIFICATION_SERVICE, None)
+            for key in (CONF_TRIP_CALENDAR, CONF_TRIP_WAZE_ENTRY):
+                if key not in user_input:
+                    self.data.pop(key, None)
 
             # Clean up stale tariff/forecast sensor keys when provider is None
             if self.data.get(CONF_TARIFF_PROVIDER) == TariffProvider.NONE:

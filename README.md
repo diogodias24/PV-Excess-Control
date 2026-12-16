@@ -24,6 +24,12 @@ What this fork adds:
 - **Restart interval:** a separate cooldown for turning an appliance back on, so the shed cooldown and the restart wait can be tuned independently.
 - **Battery SoC hysteresis:** after the minimum-SoC protection trips, the battery must recover by a set margin before appliances are re-allowed.
 - **Start threshold per appliance:** an optional minimum battery SoC an appliance needs before it may start.
+- **Daily counters survive restarts:** runtime, energy and activations per appliance are stored and restored the same day. See [ADR 0003](docs/adr/0003-persist-daily-counters.md).
+- **Stricter start gates:** nothing starts while the battery SoC or the excess reading is unavailable, and preemption only starts an appliance after something was really shed.
+- **Faster stop on sustained import:** a stop for lack of excess skips the switch interval when the appliance's own averaging window shows sustained import, or the battery is below its start threshold.
+- **Averaging windows in real time:** windows follow the configured controller interval instead of assuming 30 s.
+- **Start threshold as a number entity:** `Min Battery SoC to Start` can be changed by an automation without a reload.
+- **Trip planner (optional, off by default):** plans a night charge target from calendar trips and the solar forecast. See [Trip planner](docs/features/trip-planner.md).
 - **EV guards:** a not-charging guard, a car-at-home gate and an option to follow the car's own target SoC from an entity.
 - **Dependencies:** a missing state reading no longer counts as "dependency off".
 
