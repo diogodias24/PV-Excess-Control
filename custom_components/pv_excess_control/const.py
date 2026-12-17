@@ -278,6 +278,9 @@ GRID_CAP_RAISE_MARGIN = 0.05
 # After a stop at the grid import cap, wait this long for a new meter reading
 # before the next one: a slow meter still shows the old import.
 GRID_CAP_SETTLE_S = 60
+# Import worked out from several sensors counts as above the cap after this long:
+# one of them may be late when a load starts or a cloud passes
+DERIVED_IMPORT_CONFIRM_S = 60
 # A device may show the old value this long after a write (cloud polling)
 READBACK_GRACE_S = 300
 

@@ -1002,6 +1002,16 @@ class Optimizer:
                     ),
                     0.0,
                 )
+            blocker = None if state.is_on else self._dependency_blocker(dep_config, battery_soc, (appliance.id,))
+            if blocker is not None:
+                return (
+                    ControlDecision(
+                        appliance_id=appliance.id, action=Action.IDLE, target_current=None,
+                        reason=f"Waiting: dependency '{dep_config.name}' may not run ({blocker})",
+                        overrides_plan=False,
+                    ),
+                    0.0,
+                )
 
         # Time window check: restrict appliance to specific operating hours
         if appliance.start_after is not None or appliance.end_before is not None:
@@ -1086,6 +1096,29 @@ class Optimizer:
             )
 
         return None
+
+    def _dependency_blocker(
+        self, dependency: ApplianceConfig, battery_soc: float | None, seen: tuple[str, ...],
+    ) -> str | None:
+        """Why the dependency would be switched off if it ran now, such as its time window, else None.
+
+        Without this, an appliance starts it, both are stopped in the next
+        cycle, and that repeats. Follows what the dependency itself requires.
+        """
+        state = self._state_by_id.get(dependency.id)
+        if state is None or dependency.id in seen:
+            return None
+        if dependency.helper_only:
+            # Only its daily maximum stops a helper: without the other rules
+            dependency = replace(
+                dependency, helper_only=False, start_after=None, end_before=None,
+                ev_connected_entity=None, ev_home_entity=None, ev_target_soc=None,
+            )
+        result = self._apply_safety_rules(dependency, replace(state, is_on=True), [], self._state_by_id, battery_soc)
+        if result is not None and result[0].action == Action.OFF:
+            return result[0].reason
+        needs = self._config_by_id.get(dependency.requires_appliance or "")
+        return self._dependency_blocker(needs, battery_soc, (*seen, dependency.id)) if needs else None
 
     def _optimize_safety_only(
         self,

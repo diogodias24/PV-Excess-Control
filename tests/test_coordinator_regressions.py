@@ -872,6 +872,127 @@ class TestImportCapWithSeveralLoads:
         assert house.switches("car") == 0
 
 
+class _HybridHouse(_Loads):
+    """Export and load sensors, separate battery sensors, no import sensor. The battery takes what is left."""
+
+    def __init__(self, monkeypatch, *appliances, **kw):
+        super().__init__(monkeypatch, *appliances, states={"sensor.charge": 0, "sensor.discharge": 0, "sensor.load": 0},
+                         data={"import_export_power": None, "grid_export": "sensor.export", "load_power": "sensor.load",
+                               "battery_charge_power": "sensor.charge", "battery_discharge_power": "sensor.discharge"}, **kw)
+        self.late = [0.0]
+
+    def run_battery(self, cycles, pv, load=500, grid_charge=0.0, late=0, error=0.0):
+        """``late``: cycles the battery readings lag behind; ``error``: W the charge sensor reads too much."""
+        for _ in range(cycles):
+            total = load + sum(map(self.watts, self.loads))
+            self.late.append(grid_charge or pv - total)
+            battery = self.late[-1 - min(late, len(self.late) - 1)]
+            self.set("sensor.charge", battery + error if battery > 0 else 0)
+            self.set("sensor.discharge", max(-battery, 0))
+            self.set("sensor.load", total)
+            self.cycle(pv=pv, export=0)
+
+
+class TestImportWorkedOutFromTheBattery:
+    def test_charging_from_the_grid_is_import(self, monkeypatch):
+        """At night: 500 W house, 4400 W into the battery, and no room for 2800 W more."""
+        house = _HybridHouse(monkeypatch, _load("heater", 2800, 1, **GRID))
+        house.run_battery(10, pv=0, grid_charge=4400)
+        assert house.switches("heater") == 0 and "import cap" in house.reason("heater")
+
+    def test_a_running_load_stops_when_the_battery_starts_to_charge(self, monkeypatch):
+        house = _HybridHouse(monkeypatch, _load("heater", 2800, 1, **GRID), on=("heater",))
+        house.run_battery(5, pv=0, grid_charge=100)
+        assert house.is_on("heater")
+        house.run_battery(5, pv=0, grid_charge=4400)
+        assert not house.is_on("heater")
+
+    def test_a_missing_charge_reading_is_not_room(self, monkeypatch):
+        house = _HybridHouse(monkeypatch, _load("heater", 2800, 1, **GRID))
+        house.run_battery(5, pv=0, grid_charge=4400)
+        house.set("sensor.charge", "unavailable")
+        house.cycle()
+        assert house.switches("heater") == 0
+
+    @pytest.mark.parametrize("error", [0, 1, 200])
+    def test_sun_into_the_battery_is_room_also_if_the_sensors_do_not_match(self, monkeypatch, error):
+        house = _HybridHouse(monkeypatch, _load("heater", 5500, 1), price=0.3)
+        house.run_battery(10, pv=8000, error=error)
+        assert house.is_on("heater")
+
+    @pytest.mark.parametrize("late", [1, 2])
+    def test_a_late_battery_reading_stops_nothing(self, monkeypatch, late):
+        """Its old charging power and the new load together look like 5500 W of import."""
+        house = _HybridHouse(monkeypatch, _load("heater", 5500, 1), price=0.3)
+        house.run_battery(60, pv=9500, late=late)
+        assert house.is_on("heater") and house.switches("heater") == 1
+
+
+class TestDependencyThatMayNotRun:
+    """Starting it only to stop both in the next cycle, again and again, helps nobody."""
+
+    @pytest.mark.parametrize("pump, reason", [
+        ({"end_before": "11:00:00"}, "Outside operating window"),
+        ({"start_after": "14:00:00"}, "Outside operating window"),
+        ({"max_daily_runtime": 60}, "Max daily runtime"),
+        ({"max_daily_runtime": 60, "helper_only": True}, "Max daily runtime"),
+    ])
+    @pytest.mark.parametrize("pv", [0, 6000])
+    def test_the_load_waits(self, monkeypatch, pump, reason, pv):
+        house = _Loads(
+            monkeypatch, _load("pump", 1000, 5, **pump), _load("heater", 2800, 7, requires_appliance="pump", **GRID))
+        house.run(1, pv=pv, load=500)
+        house.coord.appliance_states["pump"].runtime_today = timedelta(hours=2)
+        house.run(40, pv=pv, load=500)
+        assert house.switches("heater") == house.switches("pump") == 0
+        assert "dependency 'pump' may not run" in house.reason("heater") and reason in house.reason("heater")
+
+    def test_it_starts_when_the_window_opens(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 1000, 5, start_after="12:10:00"),
+            _load("heater", 2800, 7, requires_appliance="pump", **GRID))
+        house.run(60)
+        assert house.is_on("heater") and house.is_on("pump")
+        assert house.switches("heater") == house.switches("pump") == 1
+
+    def test_a_helper_still_starts_for_it(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 100, 5, helper_only=True, end_before="11:00:00"),
+            _load("heater", 1500, 7, requires_appliance="pump", **GRID))
+        house.run(10)
+        assert house.is_on("heater") and house.is_on("pump")
+
+    def test_rules_a_helper_does_not_follow_do_not_hold_its_load(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 100, 5, helper_only=True, ev_connected_entity="binary_sensor.plug"),
+            _load("heater", 1500, 7, requires_appliance="pump", **GRID), states={"binary_sensor.plug": "off"})
+        house.run(10)
+        assert house.is_on("heater") and house.is_on("pump")
+
+    @pytest.mark.parametrize("on", [(), ("low",)])
+    def test_it_waits_also_for_what_its_dependency_needs(self, monkeypatch, on):
+        """Else it takes the sun from another load, or stops it, and then does not start."""
+        house = _Loads(
+            monkeypatch, _load("a", 1500, 1, requires_appliance="b"), _load("b", 100, 2, requires_appliance="c"),
+            _load("c", 100, 3, end_before="11:00:00"), _load("low", 1500, 9), on=on, price=0.3)
+        house.run(60, pv=2300)
+        assert house.is_on("low") and house.switches("low") == (0 if on else 1)
+        assert house.switches("a") == house.switches("b") == house.switches("c") == 0
+
+    def test_loads_that_need_each_other_do_not_hang_it(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("a", 500, 1, requires_appliance="b", **GRID), _load("b", 500, 2, requires_appliance="a", **GRID))
+        house.run(5)
+
+    def test_an_override_of_the_pump_lifts_its_window(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 1000, 5, end_before="11:00:00"),
+            _load("heater", 1500, 7, requires_appliance="pump", **GRID))
+        house.coord.appliance_overrides = {"pump": True}
+        house.run(10)
+        assert house.is_on("heater") and house.is_on("pump")
+
+
 def test_a_car_is_not_stopped_for_a_load_its_present_current_makes_no_room_for(monkeypatch):
     """3000 W of sun, 800 W house: a 2500 W heater does not fit, whatever the car's maximum is."""
     house = _Loads(

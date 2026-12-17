@@ -19,7 +19,7 @@
 What this fork adds:
 
 - **Battery Assist (solar-led):** a per-appliance mode where the home battery covers a capped share of a dynamic-current appliance's draw (for example an EV charger) while the sun covers the rest, down to a battery SoC floor. See [ADR 0001](docs/adr/0001-battery-assist-solar-led.md).
-- **Safety brake:** when grid import would exceed a cap, car current is limited to what fits under it and stays there, also with a manual override or a cheap-window target. An appliance that does not fit, counted with the one it requires, waits. If the limit is still exceeded, running appliances stop, lowest priority first, also with an unmet minimum runtime or a deadline; only "On Only" and a manual override keep one on. Without an import sensor the import is worked out from the other readings as far as they show it. When PV output drops sharply, current goes to the minimum at once.
+- **Safety brake:** when grid import would exceed a cap, car current is limited to what fits under it and stays there, also with a manual override or a cheap-window target. An appliance that does not fit, counted with the one it requires, waits. If the limit is still exceeded, running appliances stop, lowest priority first, also with an unmet minimum runtime or a deadline; only "On Only" and a manual override keep one on. Without an import sensor the import is worked out from the other readings as far as they show it, including a battery that charges from the grid; a value above the cap then has to last a minute before something stops. When PV output drops sharply, current goes to the minimum at once.
 - **Dynamic-current throttle:** a minimum interval and a minimum amp change limit how often the charging current is rewritten, to protect rate-limited cloud chargers. See [Dynamic Current](docs/features/dynamic-current.md).
 - **Restart interval:** a separate cooldown for turning an appliance back on, so the shed cooldown and the restart wait can be tuned independently.
 - **Battery SoC hysteresis:** after the minimum-SoC protection trips, the battery must recover by a set margin before appliances are re-allowed.
@@ -34,7 +34,7 @@ What this fork adds:
 - **Start threshold as a number entity:** `Min Battery SoC to Start` can be changed by an automation without a reload.
 - **Trip planner (optional, off by default):** plans a night charge target from calendar trips and the solar forecast. See [Trip planner](docs/features/trip-planner.md).
 - **EV guards:** a not-charging guard, a car-at-home gate and an option to follow the car's own target SoC from an entity.
-- **Dependencies:** a missing state reading no longer counts as "dependency off".
+- **Dependencies:** a missing state reading no longer counts as "dependency off". An appliance waits while the one it requires may not run, for example outside its time window or after its maximum daily runtime, instead of starting it for one cycle.
 
 ## About
 

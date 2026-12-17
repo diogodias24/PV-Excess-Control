@@ -26,6 +26,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    DERIVED_IMPORT_CONFIRM_S,
     CONF_BATTERY_ASSIST_APPLIANCES,
     CONF_BATTERY_ASSIST_MAX_SHARE,
     CONF_BATTERY_ASSIST_MIN_SOC,
@@ -1150,13 +1151,13 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.hass, battery_power_entity, power=True,
             )
         elif battery_charge_entity or battery_discharge_entity:
-            charge = _parse_sensor_float(
-                self.hass, battery_charge_entity, power=True,
-            ) or 0.0
-            discharge = _parse_sensor_float(
-                self.hass, battery_discharge_entity, power=True,
-            ) or 0.0
-            battery_power = charge - discharge
+            charge = _parse_sensor_float(self.hass, battery_charge_entity, power=True)
+            discharge = _parse_sensor_float(self.hass, battery_discharge_entity, power=True)
+            # A missing reading is not 0 W
+            if (charge is not None or not battery_charge_entity) and (
+                discharge is not None or not battery_discharge_entity
+            ):
+                battery_power = (charge or 0.0) - (discharge or 0.0)
 
         # Calculate excess. Branch selection is topology-based and identical
         # to the hybrid fix; None-handling is added within each branch body.
@@ -1825,27 +1826,49 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     bypasses_cooldown=decision.bypasses_cooldown or state is None or state.is_on,
                 )
 
-    def _battery_discharge(self) -> float | None:
-        """Watts the home battery delivers now; 0 without a battery, None if that is not measured."""
+    def _battery_discharge(self, power_state: PowerState) -> float | None:
+        """Watts the home battery delivers; 0 without a battery, None if that is not measured."""
         data = self.config_entry.data
-        if entity := data.get(CONF_BATTERY_POWER):
-            power = _parse_sensor_float(self.hass, entity, power=True)
-            return None if power is None else max(-power, 0.0)
-        if entity := data.get(CONF_BATTERY_DISCHARGE_POWER):
-            return _parse_sensor_float(self.hass, entity, power=True)
+        if data.get(CONF_BATTERY_POWER) or data.get(CONF_BATTERY_DISCHARGE_POWER):
+            return None if power_state.battery_power is None else max(-power_state.battery_power, 0.0)
         has_battery = any(data.get(key) for key in (
             CONF_BATTERY_CHARGE_POWER, CONF_BATTERY_SOC, CONF_BATTERY_MAX_DISCHARGE_ENTITY,
         ))
         return None if has_battery else 0.0
 
-    def _known_import(self, power_state: PowerState) -> float | None:
-        """Grid import in W; without a sensor for it, at least what the sun and the battery do not cover."""
-        if self.config_entry.data.get(CONF_IMPORT_EXPORT) or power_state.excess_power is None:
+    def _derived_import(self, power_state: PowerState) -> float | None:
+        """Import in W that the other sensors show, at least; None if they do not tell."""
+        excess = power_state.excess_power
+        discharge = self._battery_discharge(power_state)
+        if excess is None or discharge is None:
+            return None  # the battery may well cover it
+        charge = 0.0
+        if power_state.load_power and not power_state.grid_export:
+            # What the sun does not put into the battery comes from the grid. Sensors
+            # never match exactly: a small rest is no import.
+            charge = max(power_state.battery_power or 0.0, 0.0)
+            from_grid = charge - max(excess, 0.0)
+            charge = from_grid if from_grid > max(0.1 * charge, 200.0) else 0.0
+        return max(power_state.grid_import or 0.0, -excess - discharge, 0.0) + charge
+
+    def _known_import(self, power_state: PowerState, cap_w: float) -> float | None:
+        """Grid import in W, measured or else worked out from the other sensors.
+
+        One of those may be late when a load starts or a cloud passes, and show
+        import that is not there. A value above the cap has to last; until then
+        it counts as the cap itself: nothing starts, and nothing stops either.
+        """
+        if self.config_entry.data.get(CONF_IMPORT_EXPORT):
             return power_state.grid_import
-        discharge = self._battery_discharge()
-        if discharge is None:
-            return power_state.grid_import  # the battery may well cover it
-        return max(power_state.grid_import or 0.0, -power_state.excess_power - discharge, 0.0)
+        readings = [power_state, *(ps for ps in reversed(self.power_history) if ps is not power_state)]
+        # A missing reading: go on with the last one
+        known = [x for x in map(self._derived_import, readings[:6]) if x is not None]
+        if not known:
+            return power_state.grid_import
+        confirm = max(1, math.ceil(DERIVED_IMPORT_CONFIRM_S / self.update_interval.total_seconds()))
+        if known[0] > cap_w and any(x <= cap_w for x in known[1:1 + confirm]):
+            return cap_w
+        return known[0]
 
     def _is_applied(self, decision: ControlDecision, config: ApplianceConfig) -> bool:
         """Whether a switch decided this cycle really happens: no interval in the way, switch available."""
@@ -1855,12 +1878,12 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         return decision.bypasses_cooldown or not self.optimizer._held_by_interval(config, state)
 
-    def _lost_discharge(self, limit: float) -> float:
+    def _lost_discharge(self, power_state: PowerState, limit: float) -> float:
         """Watts the battery delivers now and would not with this discharge limit."""
         entity = self.hass.states.get(self.config_entry.data.get(CONF_BATTERY_MAX_DISCHARGE_ENTITY) or "")
         if entity is None or entity.state == STATE_UNAVAILABLE:
             return 0.0  # the limit cannot be set
-        return max((self._battery_discharge() or 0.0) - limit, 0.0)
+        return max((self._battery_discharge(power_state) or 0.0) - limit, 0.0)
 
     def _import_without_switching(self, result: OptimizerResult, power_state: PowerState, grid_import: float) -> float:
         """Net import before the decisions, plus what the battery stops delivering because of them."""
@@ -1870,7 +1893,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             net = min(net, -power_state.excess_power)
         action = result.battery_discharge_action
         if action.should_limit and action.max_discharge_watts is not None:
-            net += self._lost_discharge(action.max_discharge_watts)
+            net += self._lost_discharge(power_state, action.max_discharge_watts)
         return net
 
     def _optimize_until_starts_fit(
@@ -1896,7 +1919,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         result = run({})
         first_action = result.battery_discharge_action
         cap_w = self.config_entry.data.get(CONF_GRID_IMPORT_CAP_W, DEFAULT_GRID_IMPORT_CAP_W)
-        grid_import = self._known_import(power_state) if cap_w > 0 else None
+        grid_import = self._known_import(power_state, cap_w) if cap_w > 0 else None
         blocked: dict[str, str] = {}
         while True:
             start, reason = self._start_without_effect(result), "Waiting: cannot be switched on yet"
@@ -1907,7 +1930,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 break
             blocked[start] = reason
             result = run(blocked)
-        if blocked and self._battery_discharge() is None and first_action.should_limit:
+        if blocked and self._battery_discharge(power_state) is None and first_action.should_limit:
             # What the battery gives is not known. Released, it would hide the house
             # load, the start would seem to fit, and block the battery again.
             result.battery_discharge_action = first_action
@@ -1999,7 +2022,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 and self.optimizer._grid_allowed(config, self._latest_tariff)
             ):
                 # Once it runs, it counts as a load on cheap grid power and holds the battery back
-                least += self._lost_discharge(0.0)
+                least += self._lost_discharge(power_state, 0.0)
             if not config.override_active and expected - lowered + least > cap_w:
                 return config.id
             expected += planned
@@ -2022,7 +2045,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         also with an unmet minimum runtime: the cap protects the connection.
         Starts that do not fit never get here (_optimize_until_starts_fit).
         """
-        grid_import = self._known_import(power_state)
+        grid_import = self._known_import(power_state, cap_w)
         self._over_grid_cap = grid_import is not None and grid_import > cap_w
         if grid_import is None:
             return
