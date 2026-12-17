@@ -172,7 +172,7 @@ class TestPreemptFreesRealPower:
 class _House:
     """Closed loop around one Optimizer: switches, setpoints and draws follow the decisions."""
 
-    def __init__(self, apps, on, excess=0.0, interval=60, soc=80.0, opt=None):
+    def __init__(self, apps, on, excess=0.0, interval=30, soc=80.0, opt=None):
         self.opt = opt or _optimizer_for_tests(min_good_samples=3)
         self.apps, self.on, self.interval, self.soc = apps, dict(on), interval, soc
         self.history, self.kw, self.result = [], {}, None
@@ -295,7 +295,7 @@ class TestRunningLoadsWithoutReading:
         house.apps, house.on["c"] = house.apps[:2], 0.0
         assert all((s["a"], s["b"]) == (1000.0, 1000.0) for s in house.blind(5))
 
-    @pytest.mark.parametrize("cycles", [1, 5, 70, 130])
+    @pytest.mark.parametrize("cycles", [1, 5, 70, 110])
     def test_battery_assist_falls_back_at_its_floor(self, cycles):
         car = replace(_car(), battery_assist_enabled=True, battery_assist_max_share=50.0, battery_assist_min_soc=50.0)
         house = _House([car], {"car": 4600.0}, excess=-2300.0)
@@ -303,7 +303,7 @@ class TestRunningLoadsWithoutReading:
         house.soc = 49.0
         assert all(s["car"] == pytest.approx(2300.0, abs=30) for s in house.blind(5))
 
-    @pytest.mark.parametrize("cycles", [1, 5, 70, 130])
+    @pytest.mark.parametrize("cycles", [1, 5, 70, 110])
     def test_cheap_charging_keeps_the_battery_blocked_until_the_window_ends(self, cycles):
         car = replace(_car(allow_grid_supplement=True), cheap_grid_target_current=16.0)
         house = _House([car], {"car": 3680.0}, excess=None)
@@ -317,7 +317,7 @@ class TestRunningLoadsWithoutReading:
         house.kw["tariff"] = _make_tariff(current_price=0.30, feed_in=0.0)
         assert house.blind(1) == [{"car": 0.0}]
 
-    @pytest.mark.parametrize("cycles", [1, 5, 70, 130])
+    @pytest.mark.parametrize("cycles", [1, 5, 70, 110])
     @pytest.mark.parametrize("started_blind", [True, False])
     def test_the_end_of_an_override_stops_the_car(self, cycles, started_blind):
         """4 kW of sun would not carry 32 A, but does carry a lower current."""

@@ -204,6 +204,7 @@ class TestShedNeverStartsStoppedDynamicAppliance:
     def _shed(self, is_on: bool, instant_budget: float):
         optimizer = _optimizer_for_tests()
         optimizer._reverse_deps = {}
+        optimizer._allocated_power = {"car": 10.0 * DEFAULT_GRID_VOLTAGE}
         appliance = _charger()
         decision = ControlDecision(
             appliance_id="car", action=Action.SET_CURRENT, target_current=10.0,

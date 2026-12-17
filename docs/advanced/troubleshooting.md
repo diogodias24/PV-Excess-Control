@@ -30,7 +30,7 @@ In Developer Tools → States, find `sensor.pv_excess_control_excess_power`. If 
 
 Common causes:
 - Wrong sign convention on grid sensor (see [Sensor Mapping](../configuration/sensor-mapping.md))
-- PV power sensor is unavailable — integration defaults to 0
+- A sensor the excess is calculated from is unavailable: the excess then counts as unknown, not 0, and nothing starts until it is back (see [How It Works](how-it-works.md))
 - Load power sensor included when it should not be (if using Import/Export, load power is implicit)
 
 **Check 2: Is excess below the ON threshold?**

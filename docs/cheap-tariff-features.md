@@ -7,7 +7,9 @@ PV Excess Control responds to cheap (or negative) tariff windows in three ways:
 2. **Dynamic-current appliances with `allow_grid_supplement = true`** run
    at the new optional `cheap_grid_target_current` (defaulting to
    `max_current` for new entries) during cheap windows. Capped by
-   `max_grid_power` when set.
+   `max_grid_power` when set. Without a target they charge at `min_current`,
+   or at more when the sun alone supplies it. If `max_grid_power` and the sun
+   together do not cover `min_current`, they do not charge.
 3. **Battery** can be commanded to forced grid charge via the new
    `auto_battery_grid_charge` toggle plus a configured inverter wiring.
    See `docs/inverter-grid-charge-setup.md`.

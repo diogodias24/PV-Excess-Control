@@ -4935,13 +4935,14 @@ class TestCheapGridTargetSite1:
         # Solar portion = max(0, 0) = 0; grid carries the rest
         assert power_consumed == 0.0
 
-    def test_dynamic_current_cheap_grid_target_capped_by_max_grid_power(self):
+    @pytest.mark.parametrize(("limit", "amps"), [(4000.0, None), (5000.0, 7.2)])
+    def test_dynamic_current_cheap_grid_target_capped_by_max_grid_power(self, limit, amps):
         optimizer = _optimizer_for_tests(grid_voltage=230)
         appliance = _make_appliance(
             dynamic_current=True, current_entity="number.kona_curr",
             min_current=6.0, max_current=16.0, phases=3, current_step=0.1,
             allow_grid_supplement=True, cheap_price_threshold=0.05,
-            max_grid_power=4000.0, cheap_grid_target_current=16.0,
+            max_grid_power=limit, cheap_grid_target_current=16.0,
         )
         state = _make_state(appliance.id, is_on=False)
         tariff = _make_tariff(current_price=0.01, cheap_threshold=0.05)
@@ -4949,9 +4950,9 @@ class TestCheapGridTargetSite1:
         decision, _ = optimizer._allocate_dynamic_current(
             appliance, state, avg_budget=0.0, tariff=tariff, plan=None,
         )
-        # 4000W / (230*3) = 5.797A → floored 5.7
-        assert decision.action == Action.SET_CURRENT
-        assert decision.target_current == 5.7
+        # 4000W / (230*3) = 5.8A, below the minimum it can charge at; 5000W = 7.2A
+        assert decision.action == (Action.SET_CURRENT if amps else Action.IDLE)
+        assert decision.target_current == amps
 
     def test_dynamic_current_cheap_grid_target_none_preserves_min_current_behavior(self):
         optimizer = _optimizer_for_tests(grid_voltage=230)

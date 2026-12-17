@@ -261,6 +261,10 @@ def coordinator_factory():
         coord._last_state_change = {}
         coord._last_applied_current = {}
         coord._last_current_change_ts = {}
+        coord._last_discharge_write = None
+        coord._repeated_writes = {}
+        coord._over_grid_cap = False
+        coord._cap_limited = set()
         coord._activations_today = {}
         coord._needed_by_others = set()
         coord._previous_is_on = {}

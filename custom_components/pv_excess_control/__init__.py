@@ -12,6 +12,7 @@ from homeassistant.helpers.storage import Store
 from .const import (
     CONF_BATTERY_ASSIST_APPLIANCES,
     CONF_BATTERY_STRATEGY,
+    CONF_DYNAMIC_CURRENT,
     DOMAIN,
     SERVICE_TRIP_PLAN_REFRESH,
     TRIP_COMPUTE_HOUR,
@@ -40,12 +41,22 @@ _RUNTIME_STATE_KEYS = frozenset({
 })
 
 
+def _dynamic_current_ids(entry: ConfigEntry) -> frozenset[str]:
+    """Appliances with dynamic current, which have the Battery Assist entities."""
+    return frozenset(
+        subentry_id
+        for subentry_id, subentry in getattr(entry, "subentries", {}).items()
+        if subentry.data.get(CONF_DYNAMIC_CURRENT, False)
+    )
+
+
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Handle config entry or subentry updates by reloading.
 
     If only runtime-state keys (control_enabled, force_charge,
     battery_strategy) changed, skip the reload to avoid a 2-minute
-    optimisation blackout.
+    optimisation blackout. Turning dynamic current on or off for an
+    appliance does reload: it decides which entities the appliance has.
     """
     snapshot_key = f"{entry.entry_id}_config_snapshot"
     subentry_count_key = f"{entry.entry_id}_subentry_count"
@@ -62,7 +73,14 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
         old_subentry_count = domain_data.get(subentry_count_key, 0)
         new_subentry_count = len(getattr(entry, "subentries", {}))
 
-        if old_structural == new_structural and old_subentry_count == new_subentry_count:
+        dynamic_ids = _dynamic_current_ids(entry)
+        same_dynamic = domain_data.get(f"{entry.entry_id}_dynamic_ids", dynamic_ids) == dynamic_ids
+
+        if (
+            old_structural == new_structural
+            and old_subentry_count == new_subentry_count
+            and same_dynamic
+        ):
             _LOGGER.debug(
                 "Config entry updated (runtime state only), skipping reload"
             )
@@ -103,6 +121,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # whether a change is structural (needs reload) or runtime-only.
     hass.data[DOMAIN][f"{entry.entry_id}_config_snapshot"] = dict(entry.data)
     hass.data[DOMAIN][f"{entry.entry_id}_subentry_count"] = len(getattr(entry, "subentries", {}))
+    hass.data[DOMAIN][f"{entry.entry_id}_dynamic_ids"] = _dynamic_current_ids(entry)
 
     # Listen for config/subentry changes and reload when they happen
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -161,6 +180,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.services.async_remove(DOMAIN, SERVICE_TRIP_PLAN_REFRESH)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_config_snapshot", None)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_subentry_count", None)
+        hass.data[DOMAIN].pop(f"{entry.entry_id}_dynamic_ids", None)
 
     return unload_ok
 

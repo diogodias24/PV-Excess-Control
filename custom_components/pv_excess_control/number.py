@@ -115,7 +115,7 @@ class ApplianceSwitchIntervalNumber(CoordinatorEntity[PvExcessCoordinator], Numb
             if subentry is not None:
                 new_data = dict(subentry.data)
                 new_data[CONF_SWITCH_INTERVAL] = new_value
-                await self.hass.config_entries.async_update_subentry(
+                self.hass.config_entries.async_update_subentry(
                     self.coordinator.config_entry, subentry, data=new_data
                 )
         except Exception:
@@ -188,7 +188,7 @@ class ApplianceRestartIntervalNumber(CoordinatorEntity[PvExcessCoordinator], Num
             if subentry is not None:
                 new_data = dict(subentry.data)
                 new_data[CONF_RESTART_INTERVAL] = new_value
-                await self.hass.config_entries.async_update_subentry(
+                self.hass.config_entries.async_update_subentry(
                     self.coordinator.config_entry, subentry, data=new_data
                 )
         except Exception:
@@ -246,7 +246,7 @@ class AppliancePriorityNumber(CoordinatorEntity[PvExcessCoordinator], NumberEnti
             if subentry is not None:
                 new_data = dict(subentry.data)
                 new_data["appliance_priority"] = int(value)
-                await self.hass.config_entries.async_update_subentry(
+                self.hass.config_entries.async_update_subentry(
                     self.coordinator.config_entry, subentry, data=new_data
                 )
         except Exception:
@@ -335,7 +335,7 @@ class ApplianceMinDailyRuntimeNumber(CoordinatorEntity[PvExcessCoordinator], Num
                     new_data.pop(CONF_MIN_DAILY_RUNTIME, None)
                 else:
                     new_data[CONF_MIN_DAILY_RUNTIME] = new_value
-                await self.hass.config_entries.async_update_subentry(
+                self.hass.config_entries.async_update_subentry(
                     self.coordinator.config_entry, subentry, data=new_data
                 )
         except Exception:
@@ -425,7 +425,7 @@ class ApplianceMaxDailyRuntimeNumber(CoordinatorEntity[PvExcessCoordinator], Num
                     new_data.pop(CONF_MIN_DAILY_RUNTIME, None)
                 else:
                     new_data[CONF_MIN_DAILY_RUNTIME] = new_value
-                await self.hass.config_entries.async_update_subentry(
+                self.hass.config_entries.async_update_subentry(
                     self.coordinator.config_entry, subentry, data=new_data
                 )
         except Exception:
@@ -444,7 +444,7 @@ class ApplianceMaxDailyRuntimeNumber(CoordinatorEntity[PvExcessCoordinator], Num
                     new_data.pop(CONF_MAX_DAILY_RUNTIME, None)
                 else:
                     new_data[CONF_MAX_DAILY_RUNTIME] = new_value
-                await self.hass.config_entries.async_update_subentry(
+                self.hass.config_entries.async_update_subentry(
                     self.coordinator.config_entry, subentry, data=new_data
                 )
         except Exception:

@@ -68,7 +68,7 @@ def _heater(**kw):
 def _run(opt, current, history, apps, states, **kw):
     result = opt.optimize(
         power_state=current, appliances=apps, appliance_states=states,
-        plan=_empty_plan(), power_history=history, tariff=_make_tariff(), **kw,
+        plan=_empty_plan(), power_history=history, **{"tariff": _make_tariff(), **kw},
     )
     return {d.appliance_id: d for d in result.decisions}
 

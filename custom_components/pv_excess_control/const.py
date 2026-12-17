@@ -36,6 +36,10 @@ SHED_COOLDOWN_BYPASS_SHARE = 0.8
 # ...or when the battery is this many percent below the appliance's min_battery_soc_start.
 SHED_COOLDOWN_BYPASS_SOC_MARGIN = 2.0
 
+# Without an excess reading running appliances go on with the power available at the last
+# readings, for at most this long. After that no sun is counted on and they are stopped.
+MAX_DROPOUT_S = 3600
+
 # Power history entries the global average uses (~30 min at 30 s intervals). The history
 # itself is longer when a short interval needs more entries for MAX_AVERAGING_WINDOW_S.
 MAX_HISTORY_SIZE = 60
@@ -269,6 +273,10 @@ DEFAULT_PV_DROP_THRESHOLD_W = 2000  # watts; reduce EV current if PV drops by th
 # fires. Filters transient cloud dips so the brake doesn't slam dynamic-current
 # appliances to minimum on a single-sample blip.
 SAFETY_BRAKE_PV_DROP_MIN_SAMPLES = 2
+# Share of the grid import cap left free when a current is raised towards it
+GRID_CAP_RAISE_MARGIN = 0.05
+# A device may show the old value this long after a write (cloud polling)
+READBACK_GRACE_S = 300
 
 # Trip planner (night charge target from calendar trips and the solar forecast)
 CONF_TRIP_CALENDAR = "trip_calendar_entity"
