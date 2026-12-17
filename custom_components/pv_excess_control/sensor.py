@@ -24,6 +24,7 @@ from homeassistant.const import (
     UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -35,6 +36,10 @@ from .models import BatteryDischargeAction
 from .status_formatter import FormattedStatus, format_status
 
 _LOGGER = logging.getLogger(__name__)
+
+TRIP_SENSOR_SUFFIXES = (
+    "trip_night_target", "trip_planned_grid_kwh_tonight", "trip_planned_solar_kwh_tomorrow",
+)
 
 
 async def async_setup_entry(
@@ -58,6 +63,13 @@ async def async_setup_entry(
             TripPlannedGridKwhSensor(trip),
             TripPlannedSolarKwhSensor(trip),
         ])
+    else:
+        # Up to 0.4.9 they always existed: do not leave them behind as unavailable
+        registry = er.async_get(hass)
+        for suffix in TRIP_SENSOR_SUFFIXES:
+            entity_id = registry.async_get_entity_id("sensor", DOMAIN, f"{config_entry.entry_id}_{suffix}")
+            if entity_id:
+                registry.async_remove(entity_id)
 
     # Per-appliance sensors from subentries
     subentries = getattr(config_entry, "subentries", {})

@@ -7,7 +7,7 @@ PREEMPT with nothing to shed, then held on by switch_interval on the battery.
 D1 PREEMPT: needs a real shed, re-checks the candidate's start gates, uses ALLOCATE's budget.
 D2 SoC start gate fails closed when a SoC sensor is configured but unavailable.
 D3 no start in a cycle without a current excess reading.
-D4 shed-OFF bypasses switch_interval on sustained import (every recent reading) and when
+D4 shed-OFF bypasses switch_interval on sustained import (most recent readings) and when
    the battery is clearly below the appliance's own start SoC.
 """
 from __future__ import annotations
@@ -402,13 +402,13 @@ class TestSustainedImportBypass:
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is True
 
-    @pytest.mark.parametrize("offset", range(1, 4))
+    @pytest.mark.parametrize("offset", range(1, 3))
     def test_shorter_import_keeps_hold(self, offset):
         d = _shed_cycle(_FIRST_DEEP_IMPORT + offset, soc=96.0)
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is False
 
-    @pytest.mark.parametrize("offset", range(4, 11))
+    @pytest.mark.parametrize("offset", range(3, 11))
     def test_every_later_import_cycle_bypasses(self, offset):
         d = _shed_cycle(_FIRST_DEEP_IMPORT + offset, soc=96.0)
         assert d.action == Action.OFF

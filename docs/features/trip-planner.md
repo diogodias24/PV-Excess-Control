@@ -8,7 +8,7 @@ Privacy: only km, kWh and % leave the integration. Event titles and places are n
 ## Setup
 
 In the integration options choose the calendar, the Waze Travel Time entry and the origin. Without a calendar the planner
-is off and its sensors are not created.
+is off and its sensors are not created; existing ones are removed.
 
 The planner also reads entities with fixed names. Check the list under [Entities it reads](#entities-it-reads) first.
 
@@ -22,7 +22,7 @@ The planner also reads entities with fixed names. Check the list under [Entities
 
 `days` holds up to 7 rows (`date, weekday, grid_kwh, grid_start, grid_end, grid_to_pct, solar_kwh, solar_start,
 solar_end, solar_to_pct, trips_km, trips_kwh, soc_morning, soc_evening, forecast_kwh, home_hours, note`). It is an empty
-list, never missing, when the planner is off or the calendar is unavailable. `days`, `per_day` and `warnings` are
+list, never missing, when there is no plan, for example while the calendar is unavailable. `days`, `per_day` and `warnings` are
 excluded from the recorder.
 
 `grid_end` never passes the car stop at 08:00 (the Tesla Plugin Guard stops the car then). `grid_kwh` and `grid_to_pct`
@@ -77,6 +77,7 @@ Optional, with the value used when missing (`warnings` names most of them):
 | `input_text.solar_advice_baseline_kw` | house load, 24 comma-separated kW values | no solar credit |
 | `input_select.tesla_pool_policy` | pool load during the day: `Car Priority` or a name starting with `Winter` = 0 kW, `Everything Together` = 3.8 kW | no solar credit |
 | `binary_sensor.k10_storm_active` | storm mode of the home battery | no solar credit |
+| `input_select.k10_top_up_concurrent` | read, but has no effect on the plan yet | off |
 | `input_boolean.trip_planner_weather`, `sensor.weather_warning_level` | weather warnings; switch the first one off to ignore them | no solar credit |
 | `sensor.energy_production_today_2` / `_3`, `sensor.energy_production_tomorrow_2` / `_3`, their `sensor.power_highest_peak_time_*`, `sun.sun` | solar per array, used when the forecast provider has no hourly data | no solar credit |
 | `sensor.solar_forecast_today`, `sensor.solar_forecast_tomorrow` | sets the morning target of the home battery | 35 % |

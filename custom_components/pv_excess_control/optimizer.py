@@ -27,6 +27,7 @@ from custom_components.pv_excess_control.const import (
     MAX_HISTORY_SIZE,
     NOT_DRAWING_GRACE_SECONDS,
     SHED_COOLDOWN_BYPASS_IMPORT_W,
+    SHED_COOLDOWN_BYPASS_SHARE,
     SHED_COOLDOWN_BYPASS_SOC_MARGIN,
     SHED_COOLDOWN_BYPASS_WINDOW_S,
 )
@@ -102,7 +103,7 @@ class Optimizer:
         # Appliances with their own averaging_window that has too few good
         # readings this cycle: they must not start on the global average.
         self._window_short: set[str] = set()
-        # Every reading of the last SHED_COOLDOWN_BYPASS_WINDOW_S shows import.
+        # Most readings of the last SHED_COOLDOWN_BYPASS_WINDOW_S show import.
         self._sustained_import: bool = False
         # The current cycle has no excess reading (sensor unavailable).
         self._no_reading: bool = False
@@ -226,12 +227,18 @@ class Optimizer:
                     self._appliance_avg_excess[app.id] = per_app_avg
                 else:
                     self._window_short.add(app.id)
-        # Every reading has to show import, at least two of them: in an average,
-        # one large reading (a kettle) would pass for sustained import.
+        # Count readings, not only their average: one large reading (a kettle)
+        # would pass for sustained import. A missing reading says nothing either
+        # way, but at least half of the window has to be there.
         entries = max(2, int(SHED_COOLDOWN_BYPASS_WINDOW_S / controller_interval))
         recent = [ps.excess_power for ps in power_history[-entries:]]
-        self._sustained_import = len(recent) == entries and all(
-            x is not None and x < -SHED_COOLDOWN_BYPASS_IMPORT_W for x in recent
+        known = [x for x in recent if x is not None]
+        importing = sum(x < -SHED_COOLDOWN_BYPASS_IMPORT_W for x in known)
+        self._sustained_import = (
+            len(recent) == entries
+            and len(known) >= max(2, entries / 2)
+            and importing >= SHED_COOLDOWN_BYPASS_SHARE * len(known)
+            and sum(known) / len(known) < -SHED_COOLDOWN_BYPASS_IMPORT_W
         )
 
         # Phase 2: ALLOCATE — dual budget model.
@@ -344,11 +351,14 @@ class Optimizer:
         # Phase 3: SHED — reads the instantaneous budget (physical reality).
         # avg_excess is passed so a shed-OFF can bypass the switch_interval cooldown
         # when we are in SUSTAINED grid import (not just a transient instant dip).
-        instant_budget = self._shed(
-            decisions, sorted_appliances, state_by_id, instant_budget,
-            force_shed=force_charge,
-            avg_excess=avg_excess,
-        )
+        # Without a current reading there is no deficit to act on: the old average
+        # would be subtracted again every cycle until everything is off.
+        if not self._no_reading:
+            instant_budget = self._shed(
+                decisions, sorted_appliances, state_by_id, instant_budget,
+                force_shed=force_charge,
+                avg_excess=avg_excess,
+            )
 
         # Phase 4: BATTERY DISCHARGE PROTECTION
         battery_action = self._battery_discharge_protection(
@@ -1058,6 +1068,10 @@ class Optimizer:
                 )
                 raw_amps = available / (self.grid_voltage * phases)
                 target_amps = _step_floor(raw_amps, appliance.current_step)
+                if self._no_reading:
+                    # The old average does not see this appliance's own draw change:
+                    # following it would climb to max_current or run down to a stop.
+                    target_amps = current_power / (self.grid_voltage * phases)
 
                 # Compute cheap-window override BEFORE the "below min_current"
                 # early-return so a configured override keeps the appliance
@@ -1068,6 +1082,18 @@ class Optimizer:
                     override_amps is not None
                     and override_amps > max(target_amps, appliance.min_current)
                 )
+
+                if self._no_reading and not override_active:
+                    return (
+                        ControlDecision(
+                            appliance_id=appliance.id,
+                            action=Action.ON,
+                            target_current=None,
+                            reason="Staying on - holding current (excess sensor unavailable)",
+                            overrides_plan=False,
+                        ),
+                        0.0,
+                    )
 
                 if target_amps < appliance.min_current and not override_active:
                     # Not enough for minimum current and no override - SHED will handle turning off
@@ -1097,21 +1123,6 @@ class Optimizer:
                 power_at_target = target_amps * self.grid_voltage * phases
                 power_delta = power_at_target - current_power
                 assist_active = assist_factor > 1.0 and not override_active
-                if self._no_reading and not override_active and power_delta > 0:
-                    # The old average does not see this appliance's own draw
-                    # rise, so raising on it would climb to max_current.
-                    return (
-                        ControlDecision(
-                            appliance_id=appliance.id,
-                            action=Action.ON,
-                            target_current=None,
-                            reason="Staying on - holding current (excess sensor unavailable)",
-                            overrides_plan=False,
-                        ),
-                        # With Battery Assist part of the deficit is the battery's
-                        # share of this draw: credit it, or SHED would act on it.
-                        min(solar_available - current_power, 0.0) if assist_active else 0.0,
-                    )
                 if assist_active:
                     # Only the solar-covered part is a claim on the solar budget;
                     # the battery covers the rest of the draw.
@@ -2310,7 +2321,7 @@ class Optimizer:
     ) -> bool:
         """Whether a shed-OFF of this appliance may skip its switch_interval hold.
 
-        - Sustained import: every reading of SHED_COOLDOWN_BYPASS_WINDOW_S, and
+        - Sustained import: most readings of SHED_COOLDOWN_BYPASS_WINDOW_S, and
           the average of the appliance's own averaging window if it has one.
         - It runs while the battery is clearly below its own
           min_battery_soc_start, the level it was allowed to start at. The

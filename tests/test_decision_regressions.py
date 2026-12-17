@@ -1,10 +1,10 @@
 """Regression tests for control decisions that used to switch the wrong thing.
 
 R1 a stopped car starts at the current that instant AND average excess support.
-R2 one import reading is not "sustained import".
+R2 one import reading is not "sustained import", and one gap does not end it.
 R3 a battery SoC dropout keeps the protection on and starts nothing.
 R4 PREEMPT only gives up a load that frees power now, for a start that can happen now.
-R5 without an excess reading a running car's current is not raised.
+R5 without an excess reading running loads stay as they are.
 R6 an unavailable load sensor means unknown excess, not 0 W.
 R7 a battery hovering at the start threshold does not cycle the appliance.
 R8 a load does not start on average excess the starting car cannot find now.
@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.pv_excess_control import async_remove_entry
@@ -25,6 +26,7 @@ from custom_components.pv_excess_control.binary_sensor import ExcessAvailableBin
 from custom_components.pv_excess_control.config_flow import ApplianceSubentryFlowHandler
 from custom_components.pv_excess_control.const import DOMAIN
 from custom_components.pv_excess_control.models import Action
+from custom_components.pv_excess_control.sensor import TRIP_SENSOR_SUFFIXES, async_setup_entry
 from tests.test_init import MockState, _make_config_entry, _make_coordinator
 from tests.test_optimizer import (
     _empty_plan,
@@ -83,13 +85,25 @@ class TestSustainedImport:
         assert d.action == Action.OFF
         assert d.bypasses_cooldown is False
 
-    @pytest.mark.parametrize(("interval", "readings"), [(15, 20), (30, 10), (60, 5)])
-    def test_five_minutes_of_import_bypass(self, interval, readings):
-        assert self._shed([-300.0] * readings, interval).bypasses_cooldown is True
-        assert self._shed([-300.0] * (readings - 1), interval).bypasses_cooldown is False
+    @pytest.mark.parametrize(("interval", "readings"), [(15, 16), (30, 8), (60, 4)])
+    def test_import_in_most_of_five_minutes_bypasses(self, interval, readings):
+        assert self._shed([-300.0] * 2 * readings, interval).bypasses_cooldown is True
+        assert self._shed([-900.0] * readings, interval).bypasses_cooldown is True
+        assert self._shed([-900.0] * (readings - 1), interval).bypasses_cooldown is False
 
-    def test_a_missing_reading_is_not_import(self):
-        assert self._shed([-300.0] * 8 + [None, -300.0]).bypasses_cooldown is False
+    @pytest.mark.parametrize("gap", [None, -100.0])
+    def test_one_gap_does_not_start_the_count_again(self, gap):
+        for at in range(9):
+            tail = [-2000.0] * 10
+            tail[at] = gap
+            assert self._shed(tail).bypasses_cooldown is True, at
+
+    def test_too_few_readings_prove_nothing(self):
+        assert self._shed([None] * 6 + [-2000.0] * 4).bypasses_cooldown is False
+        assert self._shed([None] * 5 + [-2000.0] * 5).bypasses_cooldown is True
+
+    def test_a_sunny_reading_outweighs_small_import(self):
+        assert self._shed([4000.0, -300.0, -300.0, -300.0, -300.0], 60).bypasses_cooldown is False
 
 
 class TestSocDropout:
@@ -150,20 +164,36 @@ class TestPreemptFreesRealPower:
         assert self._cycle(heater, _on("heater", 0.0))["pump"].action == Action.ON
 
 
-class TestRunningCarWithoutReading:
+class TestRunningLoadsWithoutReading:
     def _blind(self, average, **kw):
         history = _history([average] * 59 + [None])
         return _run(_optimizer_for_tests(), history[-1], history, [_car(**kw)], [_on("car", 1840.0)])["car"]
 
-    def test_current_is_held(self):
-        d = self._blind(2000.0)
+    @pytest.mark.parametrize("average", [2000.0, 0.0, -400.0, -3000.0])
+    def test_current_is_held_in_both_directions(self, average):
+        d = self._blind(average)
         assert (d.action, d.target_current) == (Action.ON, None)
         assert "excess sensor unavailable" in d.reason
 
-    def test_current_may_still_go_down(self):
-        d = self._blind(-400.0)
-        assert d.action == Action.SET_CURRENT
-        assert d.target_current * 230 < 1840.0
+    def test_a_standard_load_is_not_stopped_on_the_old_average(self):
+        history = _history([-400.0] * 59 + [None])
+        d = _run(_optimizer_for_tests(), history[-1], history, [_load("heater", 50, 1000.0)], [_on("heater", 1000.0)])
+        assert d["heater"].action == Action.ON
+
+    def test_battery_protection_still_stops_them(self):
+        history = _history([2000.0] * 59 + [None], soc=10.0)
+        d = _run(_optimizer_for_tests(), history[-1], history, [_car()], [_on("car", 1840.0)], min_battery_soc=20.0)
+        assert d["car"].action == Action.OFF
+
+    @pytest.mark.parametrize("average", [2000.0, 3000.0, 6000.0])
+    def test_the_cheap_window_target_still_applies(self, average):
+        history = _history([average] * 59 + [None])
+        car = replace(_car(allow_grid_supplement=True), cheap_grid_target_current=16.0)
+        d = _optimizer_for_tests().optimize(
+            power_state=history[-1], appliances=[car], appliance_states=[_on("car", 1380.0)], plan=_empty_plan(),
+            power_history=history, tariff=_make_tariff(current_price=0.01, cheap_threshold=0.10),
+        ).decisions[0]
+        assert (d.action, d.target_current) == (Action.SET_CURRENT, 16.0)
 
 
 class TestAssistWithoutReading:
@@ -273,6 +303,23 @@ async def test_form_keeps_assist_values_saved_while_it_was_open():
     await flow.async_step_reconfigure_constraints(user_input={})
     saved = flow.async_update_and_abort.call_args.kwargs["data"]
     assert (saved["battery_assist_max_share"], saved["battery_assist_min_soc"]) == (10.0, 85.0)
+
+
+@pytest.mark.parametrize("calendar", ["calendar.trips", None])
+async def test_old_trip_sensors_are_removed_without_a_calendar(hass: HomeAssistant, calendar):
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="abc", data={"trip_calendar_entity": calendar})
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    suffixes = (*TRIP_SENSOR_SUFFIXES, "excess_power")
+    for suffix in suffixes:
+        registry.async_get_or_create("sensor", DOMAIN, f"abc_{suffix}", config_entry=entry)
+    hass.data[DOMAIN] = {"abc": MagicMock(), "abc_trip": MagicMock(config_entry=entry)}
+    created = []
+    await async_setup_entry(hass, entry, created.extend)
+    left = {s for s in suffixes if registry.async_get_entity_id("sensor", DOMAIN, f"abc_{s}")}
+    assert left == (set(suffixes) if calendar else {"excess_power"})
+    if calendar:
+        assert {f"abc_{s}" for s in TRIP_SENSOR_SUFFIXES} <= {e.unique_id for e in created}
 
 
 async def test_removing_the_entry_deletes_its_files(hass: HomeAssistant, hass_storage):

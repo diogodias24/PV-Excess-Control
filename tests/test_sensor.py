@@ -140,7 +140,7 @@ class TestSensorSetup:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("calendar", ["calendar.trips", None])
-    async def test_setup_creates_system_sensors(self, calendar):
+    async def test_setup_creates_system_sensors(self, calendar, monkeypatch):
         """async_setup_entry creates system-level sensors (no subentries)."""
         coordinator = _make_coordinator()
 
@@ -157,6 +157,9 @@ class TestSensorSetup:
         def capture(entities, *args, **kwargs):
             added_entities.extend(entities)
 
+        registry = MagicMock()
+        registry.async_get_entity_id.return_value = None
+        monkeypatch.setattr("custom_components.pv_excess_control.sensor.er.async_get", lambda hass: registry)
         await async_setup_entry(hass, config_entry, capture)
 
         # System sensors: excess_power, plan_confidence, plus 3 trip planner sensors with a calendar

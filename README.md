@@ -26,7 +26,7 @@ What this fork adds:
 - **Start threshold per appliance:** an optional minimum battery SoC an appliance needs before it may start.
 - **Daily counters survive restarts:** runtime, energy and activations per appliance are stored and restored the same day. See [ADR 0003](docs/adr/0003-persist-daily-counters.md).
 - **Stricter start gates:** nothing starts while the excess reading, or a battery SoC that a limit depends on, is unavailable. Active battery protection stays on during a dropout, and preemption only starts an appliance after something was really shed.
-- **Faster stop on sustained import:** a stop for lack of excess skips the switch interval when every reading of the last five minutes shows import, or the battery is more than 2 points below its start threshold.
+- **Faster stop on sustained import:** a stop for lack of excess skips the switch interval when most readings of the last five minutes show import, or the battery is more than 2 points below its start threshold.
 - **Averaging windows in real time:** windows follow the configured controller interval instead of assuming 30 s.
 - **Start threshold as a number entity:** `Min Battery SoC to Start` can be changed by an automation without a reload.
 - **Trip planner (optional, off by default):** plans a night charge target from calendar trips and the solar forecast. See [Trip planner](docs/features/trip-planner.md).
