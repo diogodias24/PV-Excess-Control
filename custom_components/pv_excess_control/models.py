@@ -42,6 +42,7 @@ class PowerState:
     battery_power: float | None
     ev_soc: float | None
     timestamp: datetime
+    battery_discharge: float | None = None  # only while battery_power is unknown
 
 
 @dataclass

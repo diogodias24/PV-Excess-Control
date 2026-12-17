@@ -20,7 +20,7 @@ from custom_components.pv_excess_control.forecast import (
     GenericForecastProvider,
     SolcastProvider,
 )
-from custom_components.pv_excess_control.models import BatteryDischargeAction, TariffInfo
+from custom_components.pv_excess_control.models import Action, BatteryDischargeAction, ControlDecision, TariffInfo
 from tests.test_init import MockHass, MockState, _make_config_entry, _make_coordinator
 
 CAR = {
@@ -880,8 +880,9 @@ class _HybridHouse(_Loads):
                          data={"import_export_power": None, "grid_export": "sensor.export", "load_power": "sensor.load",
                                "battery_charge_power": "sensor.charge", "battery_discharge_power": "sensor.discharge"}, **kw)
         self.late = [0.0]
+        self.imports: list[float] = []  # real import of each cycle
 
-    def run_battery(self, cycles, pv, load=500, grid_charge=0.0, late=0, error=0.0):
+    def run_battery(self, cycles, pv, load=500, grid_charge=0.0, late=0, error=0.0, missing=()):
         """``late``: cycles the battery readings lag behind; ``error``: W the charge sensor reads too much."""
         for _ in range(cycles):
             total = load + sum(map(self.watts, self.loads))
@@ -890,6 +891,9 @@ class _HybridHouse(_Loads):
             self.set("sensor.charge", battery + error if battery > 0 else 0)
             self.set("sensor.discharge", max(-battery, 0))
             self.set("sensor.load", total)
+            for name in missing:
+                self.set(f"sensor.{name}", "unavailable")
+            self.imports.append(total + battery - pv)
             self.cycle(pv=pv, export=0)
 
 
@@ -926,6 +930,127 @@ class TestImportWorkedOutFromTheBattery:
         house = _HybridHouse(monkeypatch, _load("heater", 5500, 1), price=0.3)
         house.run_battery(60, pv=9500, late=late)
         assert house.is_on("heater") and house.switches("heater") == 1
+
+
+class TestImportDuringADropout:
+    """Battery empty (``grid_charge=1``: it neither delivers nor really charges), cheap power, cap 5000 W."""
+
+    MISSING = [("charge",), ("discharge",), ("charge", "discharge"), ("load",), ("load", "charge", "discharge")]
+
+    @staticmethod
+    def _car(**extra):
+        return _car_load("car", 3, cheap_grid_target_current=32, **{"max_current": 32, **GRID, **extra})
+
+    @pytest.mark.parametrize("missing", MISSING)
+    def test_nothing_is_added_to_a_full_connection(self, monkeypatch, missing):
+        house = _HybridHouse(monkeypatch, self._car(), _load("heater", 2800, 7, **GRID))
+        house.run_battery(12, pv=0, load=1000, grid_charge=1)
+        assert house.is_on("car")
+        house.run_battery(20, pv=0, load=1000, grid_charge=1, missing=missing)
+        assert house.is_on("car") and max(house.imports) <= 5000
+
+    @pytest.mark.parametrize("missing", MISSING)
+    def test_it_holds_when_the_readings_were_never_there(self, monkeypatch, missing):
+        house = _HybridHouse(monkeypatch, self._car(), _load("heater", 2800, 7, **GRID))
+        house.run_battery(20, pv=0, load=1000, grid_charge=1, missing=missing)
+        assert max(house.imports) <= 5000
+
+    def test_a_stop_counts_also_when_the_next_reading_is_missing(self, monkeypatch):
+        """5300 W stops the heater. The old value must not stop the pump as well."""
+        house = _HybridHouse(monkeypatch, _load("pump", 1000, 5, **GRID), _load("heater", 2800, 7, **GRID),
+                             on=("pump", "heater"))
+        house.run_battery(8, pv=0, grid_charge=1)
+        while house.is_on("heater"):
+            house.run_battery(1, pv=0, load=1500, grid_charge=1)
+        house.run_battery(5, pv=0, grid_charge=1, missing=("load",))
+        assert house.is_on("pump") and not house.is_on("heater")
+
+    def test_an_overload_the_other_readings_prove_is_cut_back(self, monkeypatch):
+        """The battery delivers nothing, so what the sun does not cover is import."""
+        house = _HybridHouse(monkeypatch, _load("heater", 2800, 7, **GRID), on=("heater",))
+        house.run_battery(5, pv=0, grid_charge=1, missing=("charge",))
+        assert house.is_on("heater")
+        house.run_battery(5, pv=0, load=3000, grid_charge=1, missing=("charge",))
+        assert not house.is_on("heater")
+
+    def test_the_sun_still_starts_a_load_without_a_charge_reading(self, monkeypatch):
+        house = _HybridHouse(monkeypatch, _load("heater", 2800, 7), price=0.3)
+        house.run_battery(10, pv=8000, missing=("charge",))
+        assert house.is_on("heater")
+
+
+    @pytest.mark.parametrize("before, missing", [
+        ({"load": 4000, "grid_charge": 1}, ("charge", "discharge")), ({"load": 500, "grid_charge": 4400}, ("charge",)),
+    ])
+    def test_an_old_load_or_charge_does_not_block_the_night(self, monkeypatch, before, missing):
+        """An oven, or the battery charging from the grid, when the sensor fails. Both end soon after."""
+        house = _HybridHouse(monkeypatch, self._car())
+        house.coord._get_tariff_info = lambda: TariffInfo(0.3, 0.0, 0.1, 0.0)
+        house.run_battery(8, pv=0, **before)
+        house.run_battery(5, pv=0, **before, missing=missing)
+        house.coord._get_tariff_info = lambda: TariffInfo(0.05, 0.0, 0.1, 0.0)
+        house.run_battery(130, pv=0, grid_charge=1, missing=missing)
+        assert house.is_on("car") and max(house.imports[-100:]) <= 5000
+
+    @pytest.mark.parametrize("off", ["_startup_time", "_enabled"])
+    def test_one_high_value_after_a_pause_stops_nothing(self, monkeypatch, off):
+        house = _HybridHouse(monkeypatch, _load("heater", 2800, 7), on=("heater",), price=0.3)
+        if off == "_enabled":
+            house.coord._enabled = house.coord._was_enabled = False
+        else:
+            house.coord._startup_time = house.now
+        house.run_battery(3, pv=8000)
+        house.coord._enabled, house.coord._startup_time = True, house.now - timedelta(hours=1)
+        house.set("sensor.load", 6800)
+        house.set("sensor.charge", 7000)
+        house.cycle(pv=8000, export=0)
+        assert house.is_on("heater")
+
+    def test_a_guess_stops_nothing(self, monkeypatch):
+        """The car sleeps. Its own status and the load sensor fail together: it may draw 16 A now, or not."""
+        house = _HybridHouse(
+            monkeypatch, _car_load("car", 3, ev_charging_entity="sensor.status", **GRID), _load("heater", 2800, 7, **GRID),
+            on=("car", "heater"))
+        house.hass.states._states["sensor.status"] = MockState("stopped")
+        house.set("number.car", 16)
+        house.drawn["car"] = 0.0
+        house.run_battery(8, pv=0, grid_charge=1)
+        house.set("sensor.status", "unavailable")
+        house.run_battery(8, pv=0, grid_charge=1, missing=("load",))
+        assert house.is_on("heater")
+
+    def test_an_idle_battery_reading_proves_no_import(self, monkeypatch):
+        """The charge sensor shows 5 W. The battery may still cover the house: its discharge reading is missing."""
+        house = _HybridHouse(monkeypatch, _load("heater", 2800, 7, **GRID), on=("heater",))
+        house.run_battery(5, pv=0)
+        for _ in range(5):
+            house.set("sensor.load", 6000)
+            house.set("sensor.charge", 5)
+            house.set("sensor.discharge", "unavailable")
+            house.cycle(pv=0, export=0)
+        assert house.is_on("heater")
+
+
+def test_a_pump_is_not_stopped_while_an_undecided_load_needs_it(monkeypatch):
+    house = _Loads(monkeypatch, _load("pump", 1000, 5), _load("heater", 2800, 7, requires_appliance="pump"),
+                   on=("pump", "heater"))
+    house.run(1)  # fills the states
+    result = MagicMock(decisions=[ControlDecision("pump", Action.ON, None, "", False)])
+    house.coord._stop_over_cap(result, 5300, 5300, 5000)
+    assert result.decisions[0].action == Action.ON
+
+
+@pytest.mark.parametrize("pump, pv", [({"end_before": "12:15:00"}, 3000), ({}, 0)])
+def test_the_switch_interval_does_not_keep_a_load_on_without_its_pump(monkeypatch, pump, pv):
+    """The heater just started when the sun goes and the pump stops."""
+    house = _Loads(monkeypatch, _load("pump", 1000, 5, **pump),
+                   _load("heater", 2800, 7, requires_appliance="pump", switch_interval=900), price=0.3)
+    house.run(25, pv=8000, load=500)
+    assert house.is_on("heater")
+    for _ in range(40):
+        house.run(1, pv=pv, load=500)
+        assert house.is_on("pump") or not house.is_on("heater")
+    assert not house.is_on("heater")
 
 
 class TestDependencyThatMayNotRun:

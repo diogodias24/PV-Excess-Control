@@ -724,7 +724,12 @@ class Optimizer:
                 elif dec.action in (Action.ON, Action.SET_CURRENT):
                     running = True
                 elif dec.action == Action.OFF:
-                    continue  # already stopping
+                    # Already stopping, unless its switch interval still holds it on
+                    state = state_by_id.get(appliance.id)
+                    running = (
+                        state is not None and state.is_on and not dec.bypasses_cooldown
+                        and self._held_by_interval(appliance, state)
+                    )
                 else:  # Action.IDLE — no change this cycle, trust physical state
                     state = state_by_id.get(appliance.id)
                     running = state is not None and state.is_on

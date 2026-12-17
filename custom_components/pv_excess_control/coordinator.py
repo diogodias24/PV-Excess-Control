@@ -34,6 +34,7 @@ from .const import (
     DEFAULT_BATTERY_ASSIST_MIN_SOC,
     MAX_AVERAGING_WINDOW_S,
     MAX_BATTERY_ASSIST_SHARE,
+    MAX_DROPOUT_S,
     MAX_HISTORY_SIZE,
     CONF_ALLOW_GRID_CHARGING,
     CONF_APPLIANCE_ENTITY,
@@ -430,6 +431,10 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # as (written, shown) per appliance id or entity: see _device_value
         self._repeated_writes: dict[str, float] = {}
         self._over_grid_cap = False  # this cycle's import is above the cap
+        self._import_of: tuple[PowerState, float | None, float] | None = None  # this cycle's _note_import
+        self._imports: list[float] = []  # the last import values the readings proved, newest first
+        # Last complete reading: import, managed draw, battery charging from the grid, time
+        self._last_import: tuple[float, float, float, datetime] | None = None
         self._cap_stopped: set[str] = set()  # stopped by the cap, and not on since
         self._cap_stop: tuple[float, datetime] | None = None  # import and time of the last such stop
 
@@ -812,6 +817,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             math.ceil(MAX_AVERAGING_WINDOW_S / self.update_interval.total_seconds()),
         )
         del self.power_history[:-history_size]
+        self._note_import(power_state)  # also while nothing is controlled yet
 
         # 3. Run planner on its interval
         self._planner_counter += 1
@@ -1142,6 +1148,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Battery power: either combined sensor or separate charge/discharge
         battery_power: float | None = None
+        battery_discharge: float | None = None
         battery_power_entity = data.get(CONF_BATTERY_POWER)
         battery_charge_entity = data.get(CONF_BATTERY_CHARGE_POWER)
         battery_discharge_entity = data.get(CONF_BATTERY_DISCHARGE_POWER)
@@ -1153,11 +1160,14 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif battery_charge_entity or battery_discharge_entity:
             charge = _parse_sensor_float(self.hass, battery_charge_entity, power=True)
             discharge = _parse_sensor_float(self.hass, battery_discharge_entity, power=True)
-            # A missing reading is not 0 W
-            if (charge is not None or not battery_charge_entity) and (
-                discharge is not None or not battery_discharge_entity
+            # A missing reading is not 0 W, unless the battery does the opposite
+            # (clearly: an idle battery may read a few watts)
+            if (charge is not None or (discharge or 0.0) > 50 or not battery_charge_entity) and (
+                discharge is not None or (charge or 0.0) > 50 or not battery_discharge_entity
             ):
                 battery_power = (charge or 0.0) - (discharge or 0.0)
+            elif battery_discharge_entity:
+                battery_discharge = discharge
 
         # Calculate excess. Branch selection is topology-based and identical
         # to the hybrid fix; None-handling is added within each branch body.
@@ -1224,6 +1234,7 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             battery_power=battery_power,
             ev_soc=None,
             timestamp=datetime.now(),
+            battery_discharge=battery_discharge,
         )
 
     def _appliance_draw(self, config: ApplianceConfig, state: ApplianceState | None) -> float:
@@ -1830,7 +1841,9 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Watts the home battery delivers; 0 without a battery, None if that is not measured."""
         data = self.config_entry.data
         if data.get(CONF_BATTERY_POWER) or data.get(CONF_BATTERY_DISCHARGE_POWER):
-            return None if power_state.battery_power is None else max(-power_state.battery_power, 0.0)
+            if power_state.battery_power is None:
+                return power_state.battery_discharge
+            return max(-power_state.battery_power, 0.0)
         has_battery = any(data.get(key) for key in (
             CONF_BATTERY_CHARGE_POWER, CONF_BATTERY_SOC, CONF_BATTERY_MAX_DISCHARGE_ENTITY,
         ))
@@ -1857,18 +1870,48 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         One of those may be late when a load starts or a cloud passes, and show
         import that is not there. A value above the cap has to last; until then
         it counts as the cap itself: nothing starts, and nothing stops either.
+        The same goes for import that is possible but that no reading proves.
         """
         if self.config_entry.data.get(CONF_IMPORT_EXPORT):
             return power_state.grid_import
-        readings = [power_state, *(ps for ps in reversed(self.power_history) if ps is not power_state)]
-        # A missing reading: go on with the last one
-        known = [x for x in map(self._derived_import, readings[:6]) if x is not None]
-        if not known:
-            return power_state.grid_import
+        proven, possible = self._note_import(power_state)
+        if proven is None:
+            return None
         confirm = max(1, math.ceil(DERIVED_IMPORT_CONFIRM_S / self.update_interval.total_seconds()))
-        if known[0] > cap_w and any(x <= cap_w for x in known[1:1 + confirm]):
+        if proven > cap_w and any(x <= cap_w for x in self._imports[1:1 + confirm]):
             return cap_w
-        return known[0]
+        return max(proven, min(possible, cap_w))
+
+    def _note_import(self, power_state: PowerState) -> tuple[float | None, float]:
+        """(proven, possible) import in W from the readings there are. Remembers the last complete ones."""
+        if self._import_of is None or self._import_of[0] is not power_state:
+            self._import_of = (power_state, *self._work_out_import(power_state))
+        return self._import_of[1:]
+
+    def _work_out_import(self, power_state: PowerState) -> tuple[float | None, float]:
+        data = self.config_entry.data
+        measured = power_state.grid_import
+        discharge = self._battery_discharge(power_state)
+        if discharge is None and not (data.get(CONF_BATTERY_POWER) or data.get(CONF_BATTERY_DISCHARGE_POWER)):
+            return measured, measured or 0.0  # never known: nothing to wait for
+        excess = power_state.excess_power
+        managed = self._managed_draw()
+        last = self._last_import
+        proven = self._derived_import(power_state)
+        if proven is not None:
+            self._imports = [proven, *self._imports[:5]]
+        if excess is None:
+            # The house is not known: the last import, and what the managed loads draw more since
+            return measured or 0.0, math.inf if last is None else last[0] + managed - last[1]
+        shortfall = max(-excess - (discharge or 0.0), 0.0)
+        if proven is not None and (power_state.battery_power is not None or not (
+            data.get(CONF_BATTERY_POWER) or data.get(CONF_BATTERY_CHARGE_POWER)
+        )):
+            self._last_import = (proven, managed, proven - shortfall, power_state.timestamp)
+            return proven, proven
+        # A battery reading is missing: it may not cover the shortfall, and may still charge from the grid
+        charging = last[2] if last and excess <= 0 and _seconds_since(last[3]) < MAX_DROPOUT_S else 0.0
+        return proven or 0.0, shortfall + charging
 
     def _is_applied(self, decision: ControlDecision, config: ApplianceConfig) -> bool:
         """Whether a switch decided this cycle really happens: no interval in the way, switch available."""
@@ -2175,8 +2218,13 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if decision.target_current is not None:
                 draw = min(draw, decision.target_current * self.optimizer.grid_voltage * max(config.phases, 1))
             running[config.id] = (config, i, draw)
+        decided = {decision.appliance_id for decision in result.decisions}
+        undecided = {
+            config.requires_appliance for config in self._last_appliance_configs
+            if config.id not in decided and (state := self.appliance_states.get(config.id)) and state.is_on
+        }
         while expected > cap_w:
-            needed = {config.requires_appliance for config, _, _ in running.values()}
+            needed = undecided | {config.requires_appliance for config, _, _ in running.values()}
             stoppable = [
                 r for r in running.values()
                 if r[2] > 0 and r[0].id not in needed and not r[0].on_only and not r[0].override_active
