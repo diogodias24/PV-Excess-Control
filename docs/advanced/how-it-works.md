@@ -127,7 +127,7 @@ The Controller always runs real-time control. The Plan is a *guide*, not a hard 
 
 - Real excess < planned: the Controller sheds appliances immediately
 - Real excess > planned: the Controller allocates extra power by priority
-- Sensor unavailable: the Controller uses safe defaults (all appliances off)
+- Excess reading unavailable: nothing starts. Running appliances go on with the power that was available at the last readings; if that was not enough they are lowered or stopped, but a current is not raised on that. After a long outage, three readings are needed before they count again. Tariff windows, time windows, limits and battery protection keep working, and the status says that the sensor is unavailable. A load can therefore run from day into night if the sensor stays away: set a minimum battery SoC and a latest time where that matters
 
 Plan entries with reason `MANUAL_OVERRIDE` always win over real-time decisions.
 

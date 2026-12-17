@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import logging
 import math
+import statistics
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
@@ -55,6 +57,21 @@ _LOGGER = logging.getLogger(__name__)
 def _step_floor(value: float, step: float) -> float:
     """Round down to nearest multiple of step."""
     return math.floor(value / step) * step
+
+
+@dataclass
+class _Anchor:
+    """What was known when the excess sensor last worked, to go on without it.
+
+    ``available`` holds excess plus managed draw of the last readings: the power
+    there is for the appliances. Unlike the excess it does not change when an
+    appliance is switched, so it can be used again every cycle. ``draws`` is each
+    appliance's (is_on, watts, amps) at the last reading.
+    """
+
+    timestamp: datetime
+    available: list[float]
+    draws: dict[str, tuple[bool, float, float | None]]
 
 
 class Optimizer:
@@ -105,8 +122,10 @@ class Optimizer:
         self._window_short: set[str] = set()
         # Most readings of the last SHED_COOLDOWN_BYPASS_WINDOW_S show import.
         self._sustained_import: bool = False
-        # The current cycle has no excess reading (sensor unavailable).
+        # No usable excess this cycle: the sensor is unavailable, or only just back.
         self._no_reading: bool = False
+        # Lives across cycles, see _continue_without_reading.
+        self._anchor: _Anchor | None = None
         # A dynamic start sized on the instant view happened this cycle: what is
         # left of a higher average is not there, so later starts see both views.
         self._cap_starts_at_instant: bool = False
@@ -153,7 +172,6 @@ class Optimizer:
         self._battery_soc = power_state.battery_soc
         self._battery_soc_configured = battery_soc_configured
         self._min_battery_soc = min_battery_soc
-        self._no_reading = power_state.excess_power is None
 
         # Build lookup of appliance states by ID
         state_by_id: dict[str, ApplianceState] = {
@@ -174,6 +192,7 @@ class Optimizer:
         # Phase 1: ASSESS
         avg_excess = self._calculate_average_excess(power_history[-MAX_HISTORY_SIZE:])
         self._avg_excess = avg_excess
+        self._no_reading = power_state.excess_power is None or avg_excess is None
         self._appliance_avg_excess = {}
         self._window_short = set()
         self._sustained_import = False
@@ -198,9 +217,20 @@ class Optimizer:
         # in-progress decisions list.
         sorted_appliances = sorted(appliances, key=lambda a: (a.helper_only, a.priority, a.id))
 
-        # If ASSESS produced no trustworthy excess, take the safety-only
-        # path: run safety checks and Phase 4, skip Phases 2/2.5/3.
-        if avg_excess is None:
+        excess_now = power_state.excess_power
+        if self._no_reading:
+            excess_now = self._continue_without_reading(power_history, appliances, state_by_id)
+        elif not force_charge:  # force charge fakes the excess
+            if self._anchor is not None and any(
+                ps.excess_power is not None and ps.timestamp > self._anchor.timestamp
+                for ps in power_history[:-1]
+            ):
+                self._anchor = None  # readings went by unused: the old ones must not outvote this one
+            self._set_anchor(power_state, appliances, state_by_id)
+
+        # No trustworthy excess and nothing to go on with: take the safety-only
+        # path, which runs safety checks and Phase 4 and skips Phases 2/2.5/3.
+        if excess_now is None:
             return self._optimize_safety_only(
                 state_by_id=state_by_id,
                 sorted_appliances=sorted_appliances,
@@ -211,6 +241,8 @@ class Optimizer:
                 force_charge=force_charge,
                 auto_grid_charge_engaged=auto_grid_charge_engaged,
             )
+        if avg_excess is None:  # a long dropout: the anchor outlives the average
+            avg_excess = excess_now
 
         # Pre-compute per-appliance averaged excess for those with custom windows.
         # If the window has too few good samples (see _window_average_excess)
@@ -229,13 +261,16 @@ class Optimizer:
                     self._window_short.add(app.id)
         # Count readings, not only their average: one large reading (a kettle)
         # would pass for sustained import. A missing reading says nothing either
-        # way, but at least half of the window has to be there.
+        # way, but at least half of the window has to be there, and the newest
+        # reading must show that the import is still going on.
         entries = max(2, int(SHED_COOLDOWN_BYPASS_WINDOW_S / controller_interval))
         recent = [ps.excess_power for ps in power_history[-entries:]]
         known = [x for x in recent if x is not None]
         importing = sum(x < -SHED_COOLDOWN_BYPASS_IMPORT_W for x in known)
         self._sustained_import = (
             len(recent) == entries
+            and recent[-1] is not None
+            and recent[-1] < -SHED_COOLDOWN_BYPASS_IMPORT_W
             and len(known) >= max(2, entries / 2)
             and importing >= SHED_COOLDOWN_BYPASS_SHARE * len(known)
             and sum(known) / len(known) < -SHED_COOLDOWN_BYPASS_IMPORT_W
@@ -251,11 +286,7 @@ class Optimizer:
         # other — only their starting points differ.
         decisions: list[ControlDecision] = []
         avg_budget: float = avg_excess
-        instant_budget: float = (
-            power_state.excess_power
-            if power_state.excess_power is not None
-            else avg_excess
-        )
+        instant_budget: float = excess_now
 
         total_consumed = 0.0  # Track total power consumed by all appliances
         for appliance in sorted_appliances:
@@ -278,6 +309,9 @@ class Optimizer:
                 app_avg_budget = avg_budget
             if self._cap_starts_at_instant and not state.is_on:
                 app_avg_budget = min(app_avg_budget, instant_budget)
+            if self._no_reading and state.is_on:
+                # The frozen average would be applied again every cycle
+                app_avg_budget = instant_budget
 
             pending_before = set(self._pending_dep_decisions)
             decision, power_consumed = self._allocate_appliance(
@@ -341,8 +375,8 @@ class Optimizer:
         # PREEMPT is a turn-on decision, so feasibility checks read
         # avg_budget. It mutates instant_budget in lockstep: both are
         # threaded through and returned. It only starts things, so it is
-        # skipped in a cycle without a current excess reading.
-        if self.enable_preemption and power_state.excess_power is not None:
+        # skipped in a cycle without a usable excess reading.
+        if self.enable_preemption and not self._no_reading:
             avg_budget, instant_budget = self._preempt(
                 decisions, sorted_appliances, state_by_id,
                 avg_budget, instant_budget,
@@ -351,14 +385,11 @@ class Optimizer:
         # Phase 3: SHED — reads the instantaneous budget (physical reality).
         # avg_excess is passed so a shed-OFF can bypass the switch_interval cooldown
         # when we are in SUSTAINED grid import (not just a transient instant dip).
-        # Without a current reading there is no deficit to act on: the old average
-        # would be subtracted again every cycle until everything is off.
-        if not self._no_reading:
-            instant_budget = self._shed(
-                decisions, sorted_appliances, state_by_id, instant_budget,
-                force_shed=force_charge,
-                avg_excess=avg_excess,
-            )
+        instant_budget = self._shed(
+            decisions, sorted_appliances, state_by_id, instant_budget,
+            force_shed=force_charge,
+            avg_excess=avg_excess,
+        )
 
         # Phase 4: BATTERY DISCHARGE PROTECTION
         battery_action = self._battery_discharge_protection(
@@ -375,10 +406,97 @@ class Optimizer:
         # dependency is off or turning off this cycle (no-flow protection).
         self._enforce_dependency_offs(decisions, state_by_id)
 
+        if self._no_reading:
+            # The numbers in these texts are not live: say so
+            for i, d in enumerate(decisions):
+                state = state_by_id.get(d.appliance_id)
+                if (
+                    state is not None and state.is_on and not d.overrides_plan
+                    and d.action in (Action.ON, Action.SET_CURRENT)
+                    and "excess sensor unavailable" not in d.reason
+                ):
+                    decisions[i] = replace(d, reason=f"{d.reason} (excess sensor unavailable)")
+
         return OptimizerResult(
             decisions=decisions,
             battery_discharge_action=battery_action,
         )
+
+    def _draw(self, appliance: ApplianceConfig, state: ApplianceState) -> tuple[bool, float, float | None]:
+        """(is_on, watts, amps) of an appliance: watts measured, else from its current, else nominal."""
+        amps = state.current_amperage if appliance.dynamic_current else None
+        if not state.is_on:
+            return False, 0.0, amps
+        if state.current_power > 0:
+            watts = state.current_power
+        elif amps is not None and amps > 0:
+            watts = amps * self.grid_voltage * max(appliance.phases, 1)
+        elif appliance.actual_power_entity and not appliance.dynamic_current:
+            watts = 0.0  # a satisfied thermostat, not a missing value to fill in
+        else:
+            watts = appliance.nominal_power
+        return True, watts, amps
+
+    def _set_anchor(
+        self, reading: PowerState, appliances: list[ApplianceConfig], state_by_id: dict[str, ApplianceState],
+    ) -> None:
+        """Remember a cycle with a reading."""
+        draws = {a.id: self._draw(a, state_by_id[a.id]) for a in appliances if a.id in state_by_id}
+        available = reading.excess_power + sum(watts for _, watts, _ in draws.values())
+        same_set = self._anchor is not None and self._anchor.draws.keys() == draws.keys()
+        earlier = self._anchor.available[-2:] if same_set else []
+        self._anchor = _Anchor(reading.timestamp, [*earlier, available], draws)
+
+    def _continue_without_reading(
+        self,
+        power_history: list[PowerState],
+        appliances: list[ApplianceConfig],
+        state_by_id: dict[str, ApplianceState],
+    ) -> float | None:
+        """Estimate the excess for a cycle without a reading, None if there is nothing to go by.
+
+        The power available at the last readings minus what the appliances are set
+        to now. Their draw is worked out from switches and current settings, and
+        ``state_by_id`` is changed to match: power sensors often fail together with
+        the excess sensor, and a value that jumps to 0 is not a change in draw.
+        """
+        known = [ps for ps in power_history if ps.excess_power is not None]
+        if len(known) >= self._min_good_samples and (
+            self._anchor is None or known[-1].timestamp > self._anchor.timestamp
+        ):
+            # Restarted, or not run while readings came in: start from those. One
+            # or two are not enough, an inverter often starts with odd values.
+            middle = statistics.median(ps.excess_power for ps in known[-3:])
+            self._anchor = None
+            self._set_anchor(replace(known[-1], excess_power=middle), appliances, state_by_id)
+        anchor = self._anchor
+        if anchor is None:
+            return None
+        # The middle of three, so that a kettle or an inverter's last odd value does not count
+        estimate = statistics.median(anchor.available)
+        for appliance in appliances:
+            state = state_by_id.get(appliance.id)
+            if state is None:
+                continue
+            is_on, watts, amps = self._draw(appliance, state)
+            if appliance.id not in anchor.draws:
+                # New since the dropout began: its draw is part of the house load so far
+                anchor.draws[appliance.id] = (is_on, watts, amps)
+                anchor.available = [x + watts for x in anchor.available]
+                estimate += watts
+            was_on, old_watts, old_amps = anchor.draws[appliance.id]
+            if is_on and was_on:
+                if amps and old_watts < DEFAULT_NOT_DRAWING_THRESHOLD_W <= state.current_power:
+                    pass  # a car that slept at the last reading charges now: that is real
+                elif amps and old_amps:
+                    watts = old_watts * amps / old_amps
+                elif appliance.dynamic_current and 0 < state.current_power < old_watts:
+                    pass  # no current setting to go by: take the lower
+                else:
+                    watts = old_watts
+            state_by_id[appliance.id] = replace(state, current_power=watts)
+            estimate -= watts
+        return estimate
 
     def _calculate_average_excess(
         self,
@@ -1068,10 +1186,13 @@ class Optimizer:
                 )
                 raw_amps = available / (self.grid_voltage * phases)
                 target_amps = _step_floor(raw_amps, appliance.current_step)
-                if self._no_reading:
-                    # The old average does not see this appliance's own draw change:
-                    # following it would climb to max_current or run down to a stop.
-                    target_amps = current_power / (self.grid_voltage * phases)
+                # An estimate is good enough to lower the current, not to raise it
+                present_amps = current_power / (self.grid_voltage * phases)
+                if self._no_reading and state.current_amperage:
+                    present_amps = min(present_amps, state.current_amperage)
+                hold = self._no_reading and target_amps > present_amps
+                if hold:
+                    target_amps = present_amps
 
                 # Compute cheap-window override BEFORE the "below min_current"
                 # early-return so a configured override keeps the appliance
@@ -1083,7 +1204,7 @@ class Optimizer:
                     and override_amps > max(target_amps, appliance.min_current)
                 )
 
-                if self._no_reading and not override_active:
+                if hold and not override_active:
                     return (
                         ControlDecision(
                             appliance_id=appliance.id,
@@ -1092,7 +1213,10 @@ class Optimizer:
                             reason="Staying on - holding current (excess sensor unavailable)",
                             overrides_plan=False,
                         ),
-                        0.0,
+                        # The deficit left is this appliance's own (the battery's
+                        # share with Battery Assist, or a draw above its setting):
+                        # credit it, or SHED would take it from another one.
+                        min(excess_for_adjustment, 0.0),
                     )
 
                 if target_amps < appliance.min_current and not override_active:
@@ -1171,10 +1295,14 @@ class Optimizer:
                 )
             else:
                 # Non-dynamic: keep ON, no new allocation needed
-                reason = _format_staying_on_standard(
-                    current_power=state.current_power,
-                    off_threshold=self._off_threshold,
-                    instant_budget=instant_budget,
+                reason = (
+                    "Staying on - excess sensor unavailable"
+                    if self._no_reading
+                    else _format_staying_on_standard(
+                        current_power=state.current_power,
+                        off_threshold=self._off_threshold,
+                        instant_budget=instant_budget,
+                    )
                 )
                 return (
                     ControlDecision(

@@ -4,7 +4,7 @@ R1 a stopped car starts at the current that instant AND average excess support.
 R2 one import reading is not "sustained import", and one gap does not end it.
 R3 a battery SoC dropout keeps the protection on and starts nothing.
 R4 PREEMPT only gives up a load that frees power now, for a start that can happen now.
-R5 without an excess reading running loads stay as they are.
+R5 without an excess reading the last one counts, once; tariff, floor and override still act.
 R6 an unavailable load sensor means unknown excess, not 0 W.
 R7 a battery hovering at the start threshold does not cycle the appliance.
 R8 a load does not start on average excess the starting car cannot find now.
@@ -12,6 +12,7 @@ R9 the history covers the longest averaging window at every interval.
 """
 from __future__ import annotations
 
+import statistics
 from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock
@@ -98,6 +99,10 @@ class TestSustainedImport:
             tail[at] = gap
             assert self._shed(tail).bypasses_cooldown is True, at
 
+    @pytest.mark.parametrize("newest", [-100.0, -60.0, None])
+    def test_import_that_has_ended_is_not_sustained(self, newest):
+        assert self._shed([-900.0] * 9 + [newest]).bypasses_cooldown is False
+
     def test_too_few_readings_prove_nothing(self):
         assert self._shed([None] * 6 + [-2000.0] * 4).bypasses_cooldown is False
         assert self._shed([None] * 5 + [-2000.0] * 5).bypasses_cooldown is True
@@ -164,21 +169,358 @@ class TestPreemptFreesRealPower:
         assert self._cycle(heater, _on("heater", 0.0))["pump"].action == Action.ON
 
 
+class _House:
+    """Closed loop around one Optimizer: switches, setpoints and draws follow the decisions."""
+
+    def __init__(self, apps, on, excess=0.0, interval=60, soc=80.0, opt=None):
+        self.opt = opt or _optimizer_for_tests(min_good_samples=3)
+        self.apps, self.on, self.interval, self.soc = apps, dict(on), interval, soc
+        self.history, self.kw, self.result = [], {}, None
+        self.connected = None
+        self.measured = {}  # what a power sensor shows instead of the real draw
+        if excess is not None:
+            for _ in range(5):
+                self.step(excess, act=False)
+
+    def step(self, excess, act=True, run=True):
+        """One cycle. ``excess`` is what the sensor shows, None for a dropout."""
+        ts = NOW + timedelta(seconds=self.interval * len(self.history))
+        self.history.append(replace(_ps(excess, self.soc), timestamp=ts))
+        if not run:
+            return {}
+        states = []
+        for a in self.apps:
+            w = self.on.get(a.id, 0.0)
+            st = _on(a.id, self.measured.get(a.id, w)) if w else _make_state(id=a.id)
+            st = replace(st, ev_connected=self.connected)
+            states.append(replace(st, current_amperage=w / 230 if w and a.dynamic_current else None))
+        self.result = self.opt.optimize(
+            power_state=self.history[-1], appliances=self.apps, appliance_states=states, plan=_empty_plan(),
+            power_history=self.history[-60:], controller_interval=self.interval, battery_soc_configured=True,
+            **{"tariff": _make_tariff(), "min_battery_soc": 20.0, **self.kw})
+        decisions = {d.appliance_id: d for d in self.result.decisions}
+        for i, d in decisions.items() if act else ():
+            if d.action == Action.OFF:
+                self.on[i] = 0.0
+            elif d.action == Action.SET_CURRENT:
+                self.on[i] = d.target_current * 230
+        return decisions
+
+    def blind(self, cycles):
+        return [(self.step(None), dict(self.on))[1] for _ in range(cycles)]
+
+
 class TestRunningLoadsWithoutReading:
-    def _blind(self, average, **kw):
-        history = _history([average] * 59 + [None])
-        return _run(_optimizer_for_tests(), history[-1], history, [_car(**kw)], [_on("car", 1840.0)])["car"]
+    """A cycle without a reading goes on with the power that was available at the last ones."""
 
-    @pytest.mark.parametrize("average", [2000.0, 0.0, -400.0, -3000.0])
-    def test_current_is_held_in_both_directions(self, average):
-        d = self._blind(average)
-        assert (d.action, d.target_current) == (Action.ON, None)
-        assert "excess sensor unavailable" in d.reason
+    LOADS = [_load(i, p, 1000.0) for i, p in (("a", 10), ("b", 20), ("c", 30))]
+    ALL_ON = {"a": 1000.0, "b": 1000.0, "c": 1000.0}
 
-    def test_a_standard_load_is_not_stopped_on_the_old_average(self):
-        history = _history([-400.0] * 59 + [None])
+    @pytest.mark.parametrize("excess", [3000.0, 0.0, -700.0])
+    def test_the_car_neither_climbs_nor_runs_down(self, excess):
+        seen = _House([_car()], {"car": 2300.0}, excess).blind(120)
+        assert all(s == seen[0] for s in seen)
+        assert seen[0]["car"] == pytest.approx(2300.0 + min(excess, 0.0), abs=60)
+
+    def test_a_car_that_reports_no_current_setting_is_not_raised(self):
+        """Lowered in the last cycle with a reading, then the dropout: not back up."""
+        opt = _optimizer_for_tests()
+        history = _history([0.0] * 60)
+        for watts in (6000.0, 5000.0):
+            d = _run(opt, history[-1], history, [_car()], [_on("car", watts)])["car"]
+            history = [*history, *_history([None])]
+        assert d.target_current is None or d.target_current * 230 <= 5000.0
+
+    def test_after_a_restart_the_old_deficit_counts_once(self):
+        """Readings came in during the start-up grace period, the optimizer first runs in the dropout."""
+        house = _House([_car(priority=1), *self.LOADS], {"car": 3220.0, **self.ALL_ON}, excess=None)
+        for _ in range(4):
+            house.step(-400.0, run=False)
+        seen = house.blind(20)
+        assert all(s == seen[0] for s in seen)
+        assert seen[0] == {"car": pytest.approx(2820.0, abs=30), **self.ALL_ON}
+
+    def test_a_deficit_stops_one_load_not_all(self):
+        seen = _House(self.LOADS, self.ALL_ON, excess=-400.0).blind(20)
+        assert all(s == {"a": 1000.0, "b": 1000.0, "c": 0.0} for s in seen)
+
+    @pytest.mark.parametrize(("before", "during"), [(3.0, 0.0), (0.0, 3.0), (2300.0, 0.0)])
+    def test_a_jumping_power_sensor_is_not_a_change_in_draw(self, before, during):
+        """A sleeping car shows 3 W, then 0 W as its sensor fails: that is not 16 A more."""
+        car = replace(_car(priority=1), actual_power_entity="sensor.car")
+        house = _House([car, *self.LOADS], {"car": 3680.0, **self.ALL_ON}, excess=None)
+        house.measured["car"] = before
+        for _ in range(5):
+            house.step(500.0, act=False)
+        house.measured["car"] = during
+        assert all(s == {"car": 3680.0, **self.ALL_ON} for s in house.blind(10))
+
+    def test_a_load_sensor_that_returns_is_not_a_new_load(self):
+        loads = [replace(a, actual_power_entity=f"sensor.{a.id}") for a in self.LOADS]
+        house = _House(loads, self.ALL_ON, excess=None)
+        house.measured["a"] = 0.0
+        for _ in range(5):
+            house.step(100.0, act=False)
+        house.measured.clear()
+        assert all(s == self.ALL_ON for s in house.blind(10))
+
+    def test_the_current_is_not_raised_after_the_safety_brake(self):
+        """The brake sets 6 A after the optimizer ran; the measured draw still follows."""
+        house = _House([_car()], {"car": 3680.0}, excess=-200.0)
+        house.on["car"], house.measured["car"] = 1380.0, 3680.0
+        assert all(s == {"car": 1380.0} for s in house.blind(5))
+
+    def test_power_freed_by_the_safety_brake_counts(self):
+        """16 A lowered to 6 A leaves a 380 W deficit: the heater covers it, the car stays."""
+        house = _House([_car(priority=1), _load("heater", 50, 1000.0)], {"car": 3680.0, "heater": 1000.0}, excess=-2680.0)
+        house.on["car"] = 1380.0
+        assert all(s == {"car": 1380.0, "heater": 0.0} for s in house.blind(5))
+
+    @pytest.mark.parametrize("odd", [-2200.0, -6000.0])
+    def test_one_odd_last_reading_does_not_count(self, odd):
+        house = _House([_load("heater", 50, 1000.0)], {"heater": 1000.0}, excess=300.0)
+        house.step(odd, act=False)
+        assert all(s == {"heater": 1000.0} for s in house.blind(10))
+
+    def test_newer_readings_replace_an_old_one(self):
+        """The controller was off for a while, readings kept coming in."""
+        house = _House([_load("heater", 50, 1000.0)], {"heater": 1000.0}, excess=-3000.0)
+        for _ in range(5):
+            house.step(3000.0, run=False)
+        assert all(s == {"heater": 1000.0} for s in house.blind(10))
+
+    def test_a_load_disabled_in_the_dropout_frees_its_power(self):
+        house = _House(self.LOADS, self.ALL_ON, excess=-30.0)
+        house.blind(2)
+        house.apps, house.on["c"] = house.apps[:2], 0.0
+        assert all((s["a"], s["b"]) == (1000.0, 1000.0) for s in house.blind(5))
+
+    @pytest.mark.parametrize("cycles", [1, 5, 70, 130])
+    def test_battery_assist_falls_back_at_its_floor(self, cycles):
+        car = replace(_car(), battery_assist_enabled=True, battery_assist_max_share=50.0, battery_assist_min_soc=50.0)
+        house = _House([car], {"car": 4600.0}, excess=-2300.0)
+        assert all(s == {"car": 4600.0} for s in house.blind(cycles))
+        house.soc = 49.0
+        assert all(s["car"] == pytest.approx(2300.0, abs=30) for s in house.blind(5))
+
+    @pytest.mark.parametrize("cycles", [1, 5, 70, 130])
+    def test_cheap_charging_keeps_the_battery_blocked_until_the_window_ends(self, cycles):
+        car = replace(_car(allow_grid_supplement=True), cheap_grid_target_current=16.0)
+        house = _House([car], {"car": 3680.0}, excess=None)
+        house.kw["tariff"] = _make_tariff(current_price=0.05, feed_in=0.0)
+        for _ in range(5):
+            house.step(-4180.0)
+        for _ in range(cycles):
+            house.step(None)
+            assert house.on == {"car": 3680.0}
+            assert house.result.battery_discharge_action.max_discharge_watts == 0
+        house.kw["tariff"] = _make_tariff(current_price=0.30, feed_in=0.0)
+        assert house.blind(1) == [{"car": 0.0}]
+
+    @pytest.mark.parametrize("cycles", [1, 5, 70, 130])
+    @pytest.mark.parametrize("started_blind", [True, False])
+    def test_the_end_of_an_override_stops_the_car(self, cycles, started_blind):
+        """4 kW of sun would not carry 32 A, but does carry a lower current."""
+        for sun, expected in ((0.0, 0.0), (3000.0, 3000.0)):
+            house = _House([_car()], {"car": 0.0}, excess=None)
+            for _ in range(5):
+                house.step(sun, act=False)
+            house.apps = [_car(override_active=True)]
+            if not started_blind:
+                for _ in range(5):
+                    house.step(sun - house.on["car"])
+            assert house.blind(cycles)[-1] == {"car": 7360.0}
+            house.apps = [_car()]
+            assert all(s["car"] == pytest.approx(expected, abs=30) for s in house.blind(5))
+
+    @pytest.mark.parametrize("first", [-5000.0, 4000.0])
+    def test_the_first_readings_after_a_long_dropout_wait(self, first):
+        """A rebooting inverter starts with odd values: nothing starts or stops on one or two."""
+        pump, fan = _load("pump", 1, 500.0), _load("fan", 90, 300.0)
+        house = _House([pump, _car(), fan], {"car": 2300.0, "fan": 300.0}, excess=0.0)
+        house.blind(90)
+        for _ in range(2):
+            house.step(first)
+            assert house.on == {"car": 2300.0, "fan": 300.0}
+        d = house.step(2000.0)
+        assert "unavailable" not in d["car"].reason
+
+    def test_nothing_is_preempted_after_a_long_dropout(self):
+        house = _House([_load("pump", 1, 1000.0), _load("heater", 90, 2000.0)], {"heater": 2000.0}, excess=0.0)
+        house.opt.enable_preemption = False
+        house.blind(90)
+        house.opt.enable_preemption = True
+        house.step(0.0)
+        assert house.on == {"heater": 2000.0}
+
+    @pytest.mark.parametrize("readings", [1, 2])
+    def test_one_or_two_readings_after_a_restart_stop_nothing(self, readings):
+        house = _House([_car(), _load("heater", 50, 1000.0)], {"car": 2300.0, "heater": 1000.0}, excess=None)
+        for _ in range(readings):
+            house.step(-2500.0, run=False)
+        assert all(s == {"car": 2300.0, "heater": 1000.0} for s in house.blind(90))
+
+    def test_after_a_restart_the_middle_of_three_readings_counts(self):
+        house = _House([_load("heater", 50, 1000.0)], {"heater": 1000.0}, excess=None)
+        for excess in (300.0, 300.0, -4000.0):
+            house.step(excess, run=False)
+        assert all(s == {"heater": 1000.0} for s in house.blind(10))
+
+    def test_a_sleeping_car_switched_on_in_the_dropout_costs_nothing(self):
+        car = replace(_car(priority=1), actual_power_entity="sensor.car")
+        house = _House([car, _load("heater", 50, 1000.0)], {"heater": 1000.0}, excess=300.0)
+        house.on["car"], house.measured["car"] = 3680.0, 2.0
+        assert all(s == {"car": 3680.0, "heater": 1000.0} for s in house.blind(5))
+
+    def test_a_car_waking_up_in_the_dropout_counts(self):
+        """It slept at the last reading; now it charges without the sun for it."""
+        car = replace(_car(), actual_power_entity="sensor.car", ev_connected_entity="binary_sensor.car")
+        house = _House([car], {"car": 3680.0}, excess=None)
+        house.connected, house.measured["car"] = True, 3.0
+        for _ in range(5):
+            house.step(0.0, act=False)
+        house.measured.clear()
+        assert house.blind(2)[-1] == {"car": 0.0}
+
+    def test_a_car_without_a_power_sensor_counts_by_its_current(self):
+        house = _House([_car()], {"car": 2300.0}, excess=None)
+        house.measured["car"] = 0.0
+        for _ in range(5):
+            house.step(-700.0, act=False)
+        seen = house.blind(10)
+        assert all(s == {"car": pytest.approx(1600.0, abs=30)} for s in seen)
+
+    def test_a_car_whose_power_sensor_fails_too_still_counts_as_charging(self):
+        """0 W would read as "not drawing power" and lift the battery block."""
+        car = replace(_car(allow_grid_supplement=True), cheap_grid_target_current=16.0,
+                      actual_power_entity="sensor.car", ev_connected_entity="binary_sensor.car")
+        house = _House([car], {"car": 3680.0}, excess=None)
+        house.connected, house.kw["tariff"] = True, _make_tariff(current_price=0.05, feed_in=0.0)
+        for _ in range(5):
+            house.step(-4180.0)
+        house.measured["car"] = 0.0
+        for _ in range(5):
+            house.step(None)
+            assert house.result.battery_discharge_action.max_discharge_watts == 0
+
+    def test_the_car_counts_by_its_setting_not_by_a_lagging_sensor(self):
+        """Lowered at the last reading; the sensor still shows the old draw all through the dropout."""
+        house = _House([_car()], {"car": 4600.0}, excess=-1150.0)
+        house.measured["car"] = 4600.0
+        seen = house.blind(10)
+        assert all(s == seen[0] for s in seen)
+        assert seen[0]["car"] == pytest.approx(3450.0, abs=30)
+
+    def test_the_current_is_not_raised_at_a_higher_voltage(self):
+        """240 V measured, 230 V configured: 25 A looks like 26 A."""
+        house = _House([replace(_car(), current_step=1.0)], {"car": 25 * 230.0}, excess=0.0)
+        house.measured["car"] = 25 * 240.0
+        for _ in range(3):
+            house.step(0.0, act=False)
+        assert all(s == {"car": 25 * 230.0} for s in house.blind(5))
+
+    @pytest.mark.parametrize("phases", [1, 3])
+    def test_a_draw_above_the_setting_costs_no_other_load(self, phases):
+        """16 A set, 16.6 A measured (higher voltage), a small deficit: the car's own affair."""
+        car = replace(_car(), phases=phases, actual_power_entity="sensor.car")
+        house = _House([car, _load("heater", 500, 1000.0)], {"car": 3680.0, "heater": 1000.0}, excess=None)
+        house.measured["car"] = 16.6 * 230 * phases
+        for _ in range(5):
+            house.step(-60.0 * phases, act=False)
+        for s in house.blind(10):
+            assert s["heater"] == 1000.0
+            assert s["car"] <= 3680.0
+
+    def test_old_readings_do_not_outvote_the_first_new_one(self):
+        """Night dropout, three readings of sun, the car starts, then the next dropout."""
+        house = _House([_car()], {}, excess=-500.0)
+        house.blind(90)
+        for _ in range(3):
+            house.step(4000.0)
+        assert house.on["car"] == pytest.approx(4000.0, abs=30)
+        assert all(s["car"] == pytest.approx(4000.0, abs=30) for s in house.blind(10))
+
+    def test_one_reading_after_the_controller_was_off_is_enough(self):
+        house = _House([_load("heater", 50, 1000.0)], {"heater": 1000.0}, excess=-3000.0)
+        for _ in range(20):
+            house.step(3000.0, run=False)
+        house.step(3000.0, act=False)
+        assert all(s == {"heater": 1000.0} for s in house.blind(10))
+
+    def test_a_restart_in_a_dropout_without_any_reading_switches_nothing(self):
+        house = _House([_car(), _load("heater", 50, 1000.0)], {"car": 7360.0, "heater": 1000.0}, excess=None)
+        assert all(s == {"car": 7360.0, "heater": 1000.0} for s in house.blind(10))
+        assert house.result.decisions == []
+
+    def test_a_lasting_deficit_in_a_long_dropout_skips_the_switch_interval(self):
+        house = _House([_car(override_active=True)], {"car": 7360.0}, excess=-7000.0)
+        house.blind(90)
+        house.apps = [_car()]
+        d = house.step(None)["car"]
+        assert (d.action, d.bypasses_cooldown) == (Action.OFF, True)
+
+    def test_a_load_enabled_in_the_dropout_is_not_new_consumption(self):
+        house = _House(self.LOADS[:2], {"a": 1000.0, "b": 1000.0}, excess=0.0)
+        house.blind(2)
+        house.apps, house.on["c"] = self.LOADS, 1000.0
+        assert all(s == self.ALL_ON for s in house.blind(5))
+
+    def test_enabling_a_load_between_readings_does_not_mix_them(self):
+        """Available power of two appliances says nothing about three."""
+        house = _House(self.LOADS[:1], {"a": 1000.0}, excess=0.0)
+        house.apps = self.LOADS
+        house.on.update(b=1000.0, c=1000.0)
+        house.step(0.0, act=False)
+        assert all(s == self.ALL_ON for s in house.blind(5))
+
+    def test_a_satisfied_thermostat_is_not_filled_in_with_nominal_power(self):
+        loads = [replace(_load("heater", 10, 2000.0), actual_power_entity="sensor.h"), _load("pump", 50, 1000.0)]
+        house = _House(loads, {"heater": 2000.0, "pump": 1000.0}, excess=None)
+        house.measured["heater"] = 0.0
+        for _ in range(5):
+            house.step(0.0, act=False)
+        house.apps, house.on["heater"] = loads[1:], 0.0  # disabled: frees 0 W, not 2000 W
+        house.blind(1)
+        assert statistics.median(house.opt._anchor.available) == 1000.0
+
+    def test_an_appliance_without_a_state_is_left_out(self):
+        opt = _optimizer_for_tests()
+        history = _history([0.0] * 59 + [None])
+        d = _run(opt, history[-1], history, [_load("a", 1, 1000.0), _load("b", 2, 1000.0)], [_on("a", 1000.0)])
+        assert (d["a"].action, d["b"].reason) == (Action.ON, "No state data available")
+
+    def test_an_override_keeps_its_own_status(self):
+        house = _House([_load("heater", 50, 1000.0, override_active=True)], {"heater": 1000.0}, excess=0.0)
+        house.blind(1)
+        assert house.result.decisions[0].reason == "Manual override active"
+
+    def test_nothing_starts_in_a_long_dropout(self):
+        house = _House([_car(), _load("pump", 50, 500.0)], {}, excess=None)
+        for _ in range(5):
+            house.step(4000.0, act=False)
+        assert all(not any(s.values()) for s in house.blind(120))
+
+    @pytest.mark.parametrize("app", [_car(), _load("car", 50, 1000.0)])
+    @pytest.mark.parametrize("cycles", [1, 70])
+    def test_the_status_says_that_the_sensor_is_missing(self, app, cycles):
+        house = _House([app], {"car": 2300.0}, excess=0.0)
+        house.blind(cycles)
+        assert "excess sensor unavailable" in house.result.decisions[0].reason
+
+    def test_force_charge_is_not_taken_for_a_reading(self):
+        opt = _optimizer_for_tests()
+        history = _history([500.0] * 60)
+        state = [_on("car", 2300.0)]
+        _run(opt, history[-1], history, [_car()], state)
+        faked = _history([-10000.0] * 60)
+        _run(opt, faked[-1], faked, [_car()], state, force_charge=True)
+        history = [*history, *_history([None])]
+        assert _run(opt, history[-1], history, [_car()], state)["car"].action != Action.OFF
+
+    def test_status_text_of_an_on_off_load(self):
+        history = _history([400.0] * 59 + [None])
         d = _run(_optimizer_for_tests(), history[-1], history, [_load("heater", 50, 1000.0)], [_on("heater", 1000.0)])
-        assert d["heater"].action == Action.ON
+        assert d["heater"].reason == "Staying on - excess sensor unavailable"
 
     def test_battery_protection_still_stops_them(self):
         history = _history([2000.0] * 59 + [None], soc=10.0)
