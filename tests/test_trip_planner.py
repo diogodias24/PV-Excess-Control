@@ -460,7 +460,9 @@ def test_event_from_today_running_into_tomorrow_morning_delays_the_home_window()
     assert result.per_day[0].trips_km == 0
     # away until 07:00: hours 7,8,9 count (2 kWh each), hours 5,6 do not
     assert result.credit_kwh == pytest.approx(6.0)
-    assert result.warnings == ()
+    # only the hour from 07:00 to 08:00 is left for the night charge
+    assert result.warnings == ("car stops at 08:00: up to about 64%, goal 70%",)
+    assert result.per_day[0].grid_start == "2026-11-17T07:00"
 
 
 # ----------------------------------------------------------------------------------- per-day summary
@@ -666,7 +668,7 @@ F0_SCENARIOS = [
     ("sunny_two_days", 30.0, [day(TUE, surplus=flat(10, 9, 16)), day(WED, surplus=flat(10, 9, 16))], {}),
     ("trip_then_sun", 40.0, [day(TUE, [trip(TUE, "08:00", "18:00", 100)]), day(WED, surplus=flat(16, 9, 16))], {}),
     ("night_gain_limited", 60.0,
-     [day(TUE, [trip(TUE, "08:00", "18:00", 200)]), day(WED, [trip(WED, "07:00", "08:00", 150)], flat(16, 9, 16))], {}),
+     [day(TUE, [trip(TUE, "08:00", "18:00", 200)]), day(WED, [trip(WED, "08:00", "09:00", 150)], flat(16, 9, 16))], {}),
 ]
 
 
@@ -681,7 +683,7 @@ def test_solar_never_lifts_a_row_past_the_solar_limit(name, soc, days, kw, limit
 
 @pytest.mark.parametrize("limit,expected_kwh", [(60.0, 0.0), (80.0, 2.0), (100.0, 12.0)])
 def test_the_solar_energy_follows_the_limit_and_the_credit(limit, expected_kwh):
-    days = [day(TUE, [trip(TUE, "08:00", "18:00", 200)]), day(WED, [trip(WED, "07:00", "08:00", 150)], flat(16, 9, 16))]
+    days = [day(TUE, [trip(TUE, "08:00", "18:00", 200)]), day(WED, [trip(WED, "08:00", "09:00", 150)], flat(16, 9, 16))]
     rows = run(days, soc=60.0, solar_limit_pct=limit, night_cap_pct=90.0).per_day
     # 60: grid target 62 is already above the limit; 80: the floor leaves 2 kWh; 100: the 12 kWh credit binds
     assert rows[1].grid_to_pct == pytest.approx(62.0)
@@ -915,7 +917,7 @@ def test_later_nights_never_aim_below_the_minimum_target():
 
 
 def test_a_later_row_follows_its_own_floor_for_the_solar_room():
-    days = [day(TUE, [trip(TUE, "08:00", "18:00", 200)]), day(WED, [trip(WED, "07:00", "08:00", 150)], flat(16, 9, 16))]
+    days = [day(TUE, [trip(TUE, "08:00", "18:00", 200)]), day(WED, [trip(WED, "08:00", "09:00", 150)], flat(16, 9, 16))]
     rows = run(days, soc=60.0, night_cap_pct=90.0).per_day
     # Wednesday starts at 22 %, the night gain takes it to 62 %: 18 % of room under the limit, but the floor
     # (51 + 25 = 76 %) leaves only (80 - 76) % of 50 kWh for the sun
@@ -980,3 +982,80 @@ def test_later_night_goal_is_that_days_own_need_clamped_to_the_max_target():
     days = [day(TUE), day(WED, [trip(WED, "08:00", "09:00", 330)])]
     result = run(days, soc=60.0, max_target_pct=92.0, wh_per_km=100.0, night_cap_pct=92.0)
     assert result.per_day[1].grid_to_pct == pytest.approx(92.0)  # need 91 rounds up to 95, clamped to 92
+
+
+# ------------------------------------------------------------------------- the night charge needs the car at home
+
+
+def test_an_early_departure_ends_the_night_charge_and_warns():
+    days = [day(TUE, [trip(TUE, "05:00", "09:00", 100, 45)])]
+    result = run(days, soc=30.0, night_gain_pct=40.0)
+    row = result.per_day[0]
+    # 22:00 to 04:15 is 6.25 of 10 hours
+    assert row.grid_to_pct == pytest.approx(55.0) and row.grid_end == "2026-11-17T04:15"
+    assert result.estimate_pct == pytest.approx(55.0)
+    assert result.warnings == ("car leaves at 04:15: up to about 55%, goal 80%",)
+
+
+def test_home_again_before_the_night_end_does_not_help_the_early_trip():
+    days = [day(TUE, [trip(TUE, "05:00", "05:30", 10, 0)])]
+    assert run(days, soc=0.0, night_gain_pct=40.0).per_day[0].grid_to_pct == pytest.approx(28.0)
+
+
+def test_routine_km_at_midnight_are_not_a_departure():
+    days = [day(TUE, [trip(TUE, "00:00", "00:00", 20)])]
+    assert run(days, soc=20.0, night_gain_pct=60.0).per_day[0].grid_to_pct == pytest.approx(80.0)
+
+
+def test_an_overnight_stay_charges_nothing_that_night_so_tonight_goes_to_the_cap():
+    stay = trip(TUE, "18:00", "07:30", 50, 30, end_day=WED)
+    days = [day(TUE, [stay]), day(WED, [trip(WED, "10:00", "12:00", 200)])]
+    kw = dict(surplus_margin_pct=15.0, solar_limit_pct=50.0, night_cap_pct=90.0)
+    away = run(days, **kw)
+    back = run([day(TUE, [trip(TUE, "18:00", "20:00", 50, 30)]), days[1]], **kw)
+    assert back.target < away.target == 90.0
+    assert away.per_day[1].grid_kwh == 0.0 and away.per_day[1].grid_start is None
+
+
+def test_away_all_night_tonight_says_so():
+    away = trip(MON, "18:00", "17:00", 0, 0, end_day=TUE)
+    result = run([day(TUE, [away])], soc=40.0)
+    assert result.per_day[0].grid_kwh == 0.0 and result.estimate_pct == 40.0
+    assert result.warnings == ("car away all night: up to about 40%, goal 80%",)
+
+
+def test_a_late_return_tonight_starts_the_charge_then():
+    late = trip(MON, "20:00", "00:30", 0, 30, end_day=TUE)
+    result = run([day(TUE, [late])], soc=70.0, night_gain_pct=40.0, car_home=False)
+    row = result.per_day[0]
+    assert (row.grid_start, row.grid_end) == ("2026-11-17T01:00", "2026-11-17T03:30")
+    assert "plug-in at 01:00" in result.warnings[0]
+
+
+def test_the_way_back_may_take_longer_than_the_way_out():
+    windows = home_windows(TUE, trip_planner._away_intervals(
+        [day(TUE, [Trip(10, at(TUE, "09:00"), at(TUE, "10:00"), 10, 60)])]))
+    assert windows == [(at(TUE, "00:00"), at(TUE, "08:50")), (at(TUE, "11:00"), at(WED, "00:00"))]
+
+
+# ------------------------------------------------------------------------------------------------- the night cap
+
+
+@pytest.mark.parametrize("cap", [60.0, 80.0])
+def test_trips_above_the_night_cap_stop_at_the_cap_and_keep_the_real_need(cap):
+    # 200 km = 68 %, plus 25 % margin: 93 %, so the need is the 90 % maximum
+    result = run([day(TUE, [trip(TUE, "09:00", "12:00", 200)])], night_cap_pct=cap)
+    assert result.target == result.floor == cap
+    assert result.trips_need_pct == 90.0
+    assert f"trips need 90%, capped at {cap:.0f}%" in result.warnings
+
+
+def test_the_night_cap_also_limits_a_night_without_trips():
+    result = run([day(TUE)], night_cap_pct=60.0, solar_limit_pct=90.0)
+    assert result.target == 60.0 and result.trips_need_pct == 30.0
+    assert not any("capped at" in w for w in result.warnings)
+
+
+def test_the_solar_credit_comes_off_the_night_cap_not_off_the_higher_solar_limit():
+    result = run([day(TUE, surplus=flat(10, 10, 10))], night_cap_pct=60.0, solar_limit_pct=90.0)
+    assert result.credit == pytest.approx(10.0) and result.target == 50.0  # 60 - 10, not 90 - 10 cut to 60

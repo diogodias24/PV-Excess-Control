@@ -3,7 +3,43 @@
 Plans the night charge of the car from tomorrow's calendar trips. It runs at 20:55 and on demand, and only publishes
 sensors; it never writes a helper or talks to the car. Your own automation applies the result.
 
-Privacy: only km, kWh and % leave the integration. Event titles and places are never stored, logged or exposed.
+It runs again when the charge mode enters or leaves the night modes. `Charge Now` is a one-off: a plan already made for that night stays. When the calendar or another input is not ready it
+retries after 1 and 2 minutes, so before 21:00, then less often for about two hours. Until then a plan already made for
+the same night stays, and `warnings` says "Inputs not available at 20:55: plan from 19:55 kept". If the calendar can be
+read and only another input is missing, the new plan replaces it when its target is higher.
+
+## Privacy
+
+Event titles and addresses are never stored, logged or shown by this integration. Positions and times are not fully
+private:
+
+- **Waze:** with a Waze entry, the coordinates of home and of the places in your calendar are sent to Waze, once per new
+  route.
+- **Recorder:** Home Assistant stores every service call as a `call_service` event, including those coordinates. They stay
+  in the database and its backups until the recorder purges them.
+- **Your helpers:** `input_text.trip_planner_places` and `input_text.trip_planner_geo_1` to `_3` hold coordinates as plain
+  states. The recorder stores them too.
+- **Sensor:** `warnings` shows the start time of events without a known place to every user of Home Assistant. It is not
+  recorded. `km`, `kwh` and `status` are recorded, so the history shows when you travel and how far.
+- **Distance cache:** `.storage/pv_excess_control.trip_km_cache.<entry_id>` holds short hashes and km. Someone who has the
+  file and knows roughly where home is can work out the places. Treat it, and backups, as private.
+
+To keep the coordinates out of the database, add this to `configuration.yaml`. It stops recording *all* `call_service`
+events, not only these:
+
+```yaml
+recorder:
+  exclude:
+    event_types:
+      - call_service
+    entities:
+      - input_text.trip_planner_places
+      - input_text.trip_planner_geo_1
+      - input_text.trip_planner_geo_2
+      - input_text.trip_planner_geo_3
+```
+
+Without a Waze entry nothing is sent and the distances are estimates.
 
 ## Setup
 
@@ -16,7 +52,7 @@ The planner also reads entities with fixed names. Check the list under [Entities
 
 | Entity | State | Notes |
 | --- | --- | --- |
-| `sensor.pv_excess_control_trip_night_target` | night target in %, `unknown` unless the charge mode is Charge at Night or Solar + Night Buffer | attributes: `km`, `kwh`, `solar_credit_kwh`, `solar_credit_pct`, `per_day`, `status`, `warnings`, `computed_at`, `days`, `estimate_0800_pct`, `car_limit_pct`, `night_cap_pct`, `floor_pct`, `trips_need_pct` |
+| `sensor.pv_excess_control_trip_night_target` | night target in %, `unknown` unless the charge mode is Charge at Night or Solar + Night Buffer (during Charge Now it keeps the plan already made for that night) | attributes: `km`, `kwh`, `solar_credit_kwh`, `solar_credit_pct`, `per_day`, `status`, `warnings`, `computed_at`, `days`, `estimate_0800_pct`, `car_limit_pct`, `night_cap_pct`, `floor_pct`, `trips_need_pct`, `plan_date` (the evening it was made for), `wh_per_km`, `wh_source` (`override`, `learned` or `default`), `forecast_source` (`provider`, `shaped`, `mixed` or `none`) |
 | `sensor.pv_excess_control_trip_planned_grid_kwh_tonight` | kWh to charge from the grid tonight | `unavailable` without a plan, never 0 |
 | `sensor.pv_excess_control_trip_planned_solar_kwh_tomorrow` | kWh to charge from solar tomorrow | `unavailable` without a plan, never 0 |
 
@@ -25,11 +61,41 @@ solar_end, solar_to_pct, trips_km, trips_kwh, soc_morning, soc_evening, forecast
 list, never missing, when there is no plan, for example while the calendar is unavailable. `days`, `per_day` and `warnings` are
 excluded from the recorder.
 
+## Days and events
+
+The plan runs from tomorrow to the coming Sunday, at least `input_number.trip_planner_horizon_min_days` days. Before noon
+it starts with today.
+
+A place is looked up in this order: coordinates in the location, coordinates with 4 or more decimals in the description,
+your place names (whole words), a zone name, the place memory. Inside other text, coordinates in the location also need
+4 decimals. Within 250 m of home counts as home.
+
+- **No known place:** adds no km; `warnings` says "Not located: Tue 06 Jan 09:00". So does a map link without
+  coordinates. Online meetings (Zoom, Teams, Google Meet, Webex, or any link alone) and events without a location are
+  ignored silently, unless the text also names a known place.
+- **All-day events:** never add km, also not with a place. `warnings` counts those on the planned days.
+- **At home:** an event at home changes nothing, the car is there.
+- **Several stops:** between two events the car goes home when an event at home lies between them, or when at least an hour
+  is left there and more than the two drives take. The km then include the way home and back, and the time at home can
+  charge. Otherwise the car counts as away until the last stop.
+- **Already under way:** an event that began earlier counts as away until it ends; only its way home adds km, on that day. One that
+  begins later tonight and ends after midnight also adds the way there. An event meanwhile is reached from there, not
+  from home. An event that ends before midnight tonight is not read.
+- **Routine km:** not added on a day the car is never home.
+- **Overlapping events:** only the chain with the most km counts; the car is away during all of them.
+- **New routes:** at most 12 Waze lookups per run, the soonest day first. The rest is estimated ("N route(s) estimated")
+  and looked up on the next run.
+
+The night charge counts only while the car is at home, and only until the first departure of the day. If that is not
+enough, `warnings` says "car leaves at 04:15: up to about 55%, goal 75%" or "car away all night: ...". Nights away later in
+the plan raise tonight's target, up to the night cap.
+
 `grid_end` never passes the car stop at 08:00 (the Tesla Plugin Guard stops the car then). `grid_kwh` and `grid_to_pct`
 are what the learned night gain (`input_number.trip_planner_night_gain`, measured over 22:00 to 08:00) can deliver by
 that time. If that is less than the goal, `warnings` says "car stops at 08:00: up to about N%, goal G%".
 
-`estimate_0800_pct` is a best case, not a forecast: the car plugged in at 22:00, the learned rate, no stop. It reads the
+`estimate_0800_pct` is a best case, not a forecast: the car plugged in at 22:00 or when it gets home, the learned rate, no
+stop. After an early departure it is the level at the departure. It reads the
 car limit like the 21:00 writer does (`number.tesla_ble_charging_limit` if 50 or more, else `number.tesla_charge_limit`)
 and takes the writer's raise into account: a limit below a goal of 50 or more is raised to the goal, so it caps nothing.
 Only a limit the writer leaves below the estimate caps it, and `warnings` says "car limit N% is below the goal G%: the
@@ -41,11 +107,12 @@ number.
 
 ## Service
 
-`pv_excess_control.trip_plan_refresh` recomputes the plan now.
+`pv_excess_control.trip_plan_refresh` recomputes the plan now, with the same retries as at 20:55.
 
 ## Helper
 
 `input_number.trip_planner_horizon_min_days` (1 to 7, default 2): the least number of days planned ahead.
+[`trip-planner-helpers.json`](../../trip-planner-helpers.json) holds its definition; the other helpers are yours to create.
 
 `input_number.trip_planner_night_cap_pct` (50 to 90, step 5, set to 80): the night ceiling, strict. No night target, no
 planner floor (`floor_pct`) and no look-ahead goal passes it, trip nights included. Without trips that need more, the

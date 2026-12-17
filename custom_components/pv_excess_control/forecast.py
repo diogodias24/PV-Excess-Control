@@ -6,6 +6,7 @@ Designed to be HA-agnostic: accepts raw state dicts, not HA objects.
 from __future__ import annotations
 
 import logging
+import math
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from typing import Any
@@ -16,11 +17,12 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _parse_float(value: Any) -> float | None:
-    """Parse a value to float, returning None on failure."""
+    """Parse an energy or power value; None unless it is a finite number from 0 up."""
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 def _safe_float(state: str) -> float:
@@ -98,11 +100,9 @@ class SolcastProvider(ForecastProvider):
                 list(attributes.keys()),
             )
         tomorrow_raw = attributes.get("forecast_tomorrow")
-        try:
-            tomorrow_kwh: float | None = float(tomorrow_raw) if tomorrow_raw is not None else None
-        except (ValueError, TypeError):
-            _LOGGER.warning("Solcast: forecast_tomorrow not numeric: %r", tomorrow_raw)
-            tomorrow_kwh = None
+        tomorrow_kwh = _parse_float(tomorrow_raw)
+        if tomorrow_kwh is None and tomorrow_raw is not None:
+            _LOGGER.warning("Solcast: forecast_tomorrow is not a usable number: %r", tomorrow_raw)
 
         hourly_breakdown = self._parse_forecasts(forecasts_raw or [])
 
@@ -113,7 +113,7 @@ class SolcastProvider(ForecastProvider):
         return ForecastData(
             remaining_today_kwh=remaining,
             hourly_breakdown=hourly_breakdown,
-            tomorrow_total_kwh=tomorrow_kwh if tomorrow_kwh is not None else None,
+            tomorrow_total_kwh=tomorrow_kwh,
         )
 
     def _parse_forecasts(self, forecasts_raw: list[dict]) -> list[HourlyForecast]:
@@ -130,9 +130,9 @@ class SolcastProvider(ForecastProvider):
 
         for slot in forecasts_raw:
             period_start_raw = slot.get("period_start")
-            pv_estimate_kw = slot.get("pv_estimate", 0.0)
+            pv_estimate_kw = _parse_float(slot.get("pv_estimate", 0.0))
 
-            if period_start_raw is None:
+            if period_start_raw is None or pv_estimate_kw is None:
                 continue
 
             dt = _parse_iso(period_start_raw)
@@ -212,7 +212,8 @@ class ForecastSolarProvider(ForecastProvider):
                     else:
                         key_date = date.fromisoformat(str(key))
                     if key_date == tomorrow_date:
-                        tomorrow_total_kwh = float(wh_value) / 1000.0
+                        wh = _parse_float(wh_value)
+                        tomorrow_total_kwh = wh / 1000.0 if wh is not None else None
                         break
                 except (ValueError, TypeError, AttributeError):
                     continue
@@ -236,10 +237,10 @@ class ForecastSolarProvider(ForecastProvider):
         result: list[HourlyForecast] = []
         for timestamp_str, watts_value in watts_dict.items():
             dt = _parse_iso(timestamp_str)
-            if dt is None:
+            watts = _parse_float(watts_value)
+            if dt is None or watts is None:
                 continue
 
-            watts = float(watts_value)
             kwh = watts / 1000.0  # average watts over 1 hour -> kWh
 
             result.append(HourlyForecast(

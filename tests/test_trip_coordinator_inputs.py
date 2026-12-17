@@ -24,11 +24,10 @@ from custom_components.pv_excess_control.trip_coordinator import (
     DEFAULTS,
     MSG_NO_ROUTES,
     TripSnapshot,
-    _estimate,
     _raw_event,
 )
 from custom_components.pv_excess_control.trip_inputs import k10_target_0800
-from custom_components.pv_excess_control.trip_places import address_hash, haversine_km
+from custom_components.pv_excess_control.trip_places import address_hash, estimate_leg, haversine_km
 from custom_components.pv_excess_control.trip_planner import STATUS_OK, PlanResult
 from tests.test_trip_coordinator import (  # noqa: F401 (_no_waze_unload is an autouse fixture)
     FORECAST,
@@ -433,11 +432,11 @@ class TestCalendarItems:
 
     def test_estimate_is_the_straight_line_times_1_4_at_50_kmh(self):
         home = (40.0, 5.0)
-        km, minutes = _estimate("home", "40.0000,5.5000", home)
+        km, minutes = estimate_leg("home", "40.0000,5.5000", home)
         assert km == pytest.approx(haversine_km(home, (40.0, 5.5)) * 1.4)
         assert minutes == pytest.approx(km / 50 * 60)
-        assert _estimate("40.0000,5.5000", "home", home)[0] == pytest.approx(km)
-        far, _ = _estimate("41.0000,5.0000", "40.0000,5.5000", home)
+        assert estimate_leg("40.0000,5.5000", "home", home)[0] == pytest.approx(km)
+        far, _ = estimate_leg("41.0000,5.0000", "40.0000,5.5000", home)
         assert far == pytest.approx(haversine_km((41.0, 5.0), (40.0, 5.5)) * 1.4)
 
 
@@ -467,24 +466,31 @@ class TestRoutes:
         coord, fakes = await _make(hass)
         await coord._async_compute(NOW)
         assert fakes.waze_calls == [
-            {"origin": PLACE_A, "destination": HOME_TEXT, "region": "eu", "units": "metric"}]
+            {"origin": HOME_TEXT, "destination": PLACE_A, "region": "eu", "units": "metric"}]
 
     async def test_home_is_sent_as_coordinates_on_either_side_of_a_leg(self, hass: HomeAssistant):
         coord, fakes = await _make(hass)
+        running = {**_raw(18, 0, 17, 0, EVENT_A, day=5), "end": "2026-01-06T17:00:00+00:00"}
+        fakes.events = [running, _raw(18, 0, 19, 0, EVENT_B)]
+        await coord._async_compute(NOW)
+        assert [(c["origin"], c["destination"]) for c in fakes.waze_calls] == [
+            (PLACE_A, HOME_TEXT), (HOME_TEXT, PLACE_B)]
+
+    async def test_a_failed_route_is_not_asked_again_in_the_same_run(self, hass: HomeAssistant):
+        coord, fakes = await _make(hass)
         fakes.waze_fail_first = 1
         snap = await coord._async_compute(NOW)
-        assert [(c["origin"], c["destination"]) for c in fakes.waze_calls] == [
-            (PLACE_A, HOME_TEXT), (HOME_TEXT, PLACE_A)]
-        assert snap.km == pytest.approx(40.0 + _estimate(PLACE_A, "home", (10.0, 10.0))[0])
+        assert len(fakes.waze_calls) == 1
+        assert snap.km == pytest.approx(2 * estimate_leg(PLACE_A, "home", (10.0, 10.0))[0])
         assert "1 route(s) estimated." in snap.warnings
 
     async def test_a_failed_route_is_estimated_and_counted(self, hass: HomeAssistant):
         coord, fakes = await _make(hass)
         fakes.waze_fails = True
         snap = await coord._async_compute(NOW)
-        assert "2 route(s) estimated." in snap.warnings
-        assert snap.km == pytest.approx(2 * _estimate(PLACE_A, "home", (10.0, 10.0))[0])
-        assert len(fakes.waze_calls) == 2
+        assert "1 route(s) estimated." in snap.warnings
+        assert snap.km == pytest.approx(2 * estimate_leg(PLACE_A, "home", (10.0, 10.0))[0])
+        assert len(fakes.waze_calls) == 1
 
     @pytest.mark.parametrize("region, expected", [("US", "us"), ("eu", "eu"), ("Il", "il")])
     async def test_region_comes_from_the_route_entry_lower_cased(self, hass: HomeAssistant, region, expected):
@@ -523,7 +529,7 @@ class TestRoutes:
         snap = await coord._async_compute(NOW)
         assert not coord._waze_ready()
         assert MSG_NO_ROUTES in snap.warnings
-        assert snap.km == pytest.approx(2 * _estimate(PLACE_A, "home", (10.0, 10.0))[0])
+        assert snap.km == pytest.approx(2 * estimate_leg(PLACE_A, "home", (10.0, 10.0))[0])
 
     async def test_no_trips_means_no_route_warning_and_no_calls(self, hass: HomeAssistant):
         coord, fakes = await _make(hass, waze=False)
@@ -546,14 +552,14 @@ class TestRoutes:
 
     def test_estimate_is_the_straight_line_times_1_4_at_50_kmh(self):
         home = (40.0, 5.0)
-        km, minutes = _estimate("home", "40.0000,5.5000", home)
+        km, minutes = estimate_leg("home", "40.0000,5.5000", home)
         assert km == pytest.approx(haversine_km(home, (40.0, 5.5)) * 1.4)
         assert minutes == pytest.approx(km / 50 * 60)
-        assert _estimate("40.0000,5.5000", "home", home)[0] == pytest.approx(km)
-        far, _ = _estimate("41.0000,5.0000", "40.0000,5.5000", home)
+        assert estimate_leg("40.0000,5.5000", "home", home)[0] == pytest.approx(km)
+        far, _ = estimate_leg("41.0000,5.0000", "40.0000,5.5000", home)
         assert far == pytest.approx(haversine_km((41.0, 5.0), (40.0, 5.5)) * 1.4)
         # latitude first: swapped coordinates would be a different point at this latitude
-        assert _estimate("home", "60.0000,5.0000", home)[0] == pytest.approx(haversine_km(home, (60.0, 5.0)) * 1.4)
+        assert estimate_leg("home", "60.0000,5.0000", home)[0] == pytest.approx(haversine_km(home, (60.0, 5.0)) * 1.4)
 
 
 # ------------------------------------------------------------------------------------ trips and lanes
@@ -578,7 +584,8 @@ class TestTrips:
         assert snap.km == pytest.approx(320.0)
         trips = seen[-1][0][0].trips
         assert [(t.km, t.start.hour, t.start.minute, t.end.hour, t.travel_min) for t in trips] == [
-            (10.0, 9, 0, 10, 45.0), (310.0, 11, 0, 12, 45.0), (0.0, 9, 30, 11, 45.0)]
+            (10.0, 9, 0, 11, 45.0), (310.0, 11, 0, 12, 45.0), (0.0, 9, 30, 11, 45.0)]
+        assert [t.back_min for t in trips] == [0.0, 45.0, 45.0]  # out from the first stop to the second
 
     async def test_the_same_place_twice_has_no_leg_between(self, hass: HomeAssistant, seen):
         coord, fakes = await _make(hass)
@@ -692,10 +699,10 @@ class TestForecast:
         _set_forecast(hass, {"2026-01-06T10:00:00+00:00": 6000, "2026-01-06T23:00:00+00:00": 3000})
         assert coord._forecast_by_date() == {JAN6: {11: 6.0}, date(2026, 1, 7): {0: 3.0}}
 
-    async def test_negative_forecast_counts_as_zero(self, hass: HomeAssistant):
+    async def test_negative_forecast_hour_is_left_out(self, hass: HomeAssistant):
         coord, _ = await _make(hass)
         _set_forecast(hass, {"2026-01-06T10:00:00+00:00": -500, "2026-01-06T11:00:00+00:00": 4000})
-        assert coord._forecast_by_date() == {JAN6: {10: 0.0, 11: 4.0}}
+        assert coord._forecast_by_date() == {JAN6: {11: 4.0}}
 
     async def test_negative_forecast_never_lowers_a_summed_hour(self, hass: HomeAssistant):
         coord, _ = await _make(hass)

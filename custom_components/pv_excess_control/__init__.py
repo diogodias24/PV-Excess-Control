@@ -86,10 +86,10 @@ def trip_key(entry_id: str) -> str:
 
 
 async def _async_trip_plan_refresh(hass: HomeAssistant, call: ServiceCall) -> None:
-    """Recompute the trip plan of every entry now."""
+    """Recompute the trip plan of every entry now, with retries while an input is not ready."""
     for value in list(hass.data.get(DOMAIN, {}).values()):
         if isinstance(value, TripCoordinator):
-            await value.async_refresh()
+            await value.async_first_plan()
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -130,7 +130,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][trip_key(entry.entry_id)] = trip
 
     async def _trip_timer(now):
-        await trip.async_refresh()
+        await trip.async_first_plan()
 
     entry.async_on_unload(
         async_track_time_change(hass, _trip_timer, hour=TRIP_COMPUTE_HOUR, minute=TRIP_COMPUTE_MINUTE, second=0)

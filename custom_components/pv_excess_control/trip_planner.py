@@ -31,12 +31,21 @@ NOTE_OK = "ok"
 
 @dataclass(frozen=True)
 class Trip:
-    """One calendar event with a place: distance, time span and travel time each way."""
+    """One calendar event with a place: distance, time span and travel time (``back_min`` None: the same way back)."""
 
     km: float
     start: datetime
     end: datetime
     travel_min: float = 0.0
+    back_min: float | None = None
+
+    @property
+    def leaves(self) -> datetime:
+        return self.start - timedelta(minutes=self.travel_min)
+
+    @property
+    def returns(self) -> datetime:
+        return self.end + timedelta(minutes=self.travel_min if self.back_min is None else self.back_min)
 
 
 @dataclass(frozen=True)
@@ -133,26 +142,35 @@ def horizon_dates(today: date, min_days: int = 2) -> list[date]:
 
 
 def _away_intervals(days: Sequence[Day]) -> list[tuple[datetime, datetime]]:
-    return sorted(
-        (t.start - timedelta(minutes=t.travel_min), t.end + timedelta(minutes=t.travel_min))
-        for d in days for t in d.trips
-    )
+    return sorted((t.leaves, t.returns) for d in days for t in d.trips)
+
+
+def _home_spans(
+    begin: datetime, finish: datetime, away: Sequence[tuple[datetime, datetime]]
+) -> list[tuple[datetime, datetime]]:
+    """The parts of begin..finish outside every away interval."""
+    cursor = begin
+    spans: list[tuple[datetime, datetime]] = []
+    for start, end in away:
+        if start >= finish:
+            break
+        if start > cursor:
+            spans.append((cursor, start))
+        cursor = max(cursor, end)
+    if cursor < finish:
+        spans.append((cursor, finish))
+    return spans
 
 
 def home_windows(day: date, away: Sequence[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
     """The parts of ``day`` outside every away interval (events widened by their travel time)."""
-    cursor = datetime.combine(day, time.min)
-    day_end = cursor + timedelta(days=1)
-    windows: list[tuple[datetime, datetime]] = []
-    for start, end in away:
-        if start >= day_end:
-            break
-        if start > cursor:
-            windows.append((cursor, start))
-        cursor = max(cursor, end)
-    if cursor < day_end:
-        windows.append((cursor, day_end))
-    return windows
+    midnight = datetime.combine(day, time.min)
+    return _home_spans(midnight, midnight + timedelta(days=1), away)
+
+
+def away_all_day(day: date, trips: Sequence[Trip]) -> bool:
+    """The car is never home on ``day``."""
+    return not home_windows(day, sorted((t.leaves, t.returns) for t in trips))
 
 
 def _overlap_hours(windows: Sequence[tuple[datetime, datetime]], start: datetime, end: datetime) -> float:
@@ -226,20 +244,40 @@ def _night_window(day: date, p: Params, night_end: time) -> tuple[datetime, date
     return start, end if end > start else end + timedelta(days=1)
 
 
-def _night_capacity_pct(day: date, p: Params, night_end: time) -> float | None:
-    """What the night charge feeding ``day`` can add by ``night_end`` at the learned rate (None: no rate, no cap)."""
+def _charge_spans(
+    day: Day, p: Params, night_end: time, away: Sequence[tuple[datetime, datetime]]
+) -> list[tuple[datetime, datetime]]:
+    """When the car can take the night charge that feeds ``day``: home, until the night end or its first departure."""
+    start, end = _night_window(day.date, p, night_end)
+    leaves = [t.leaves for t in day.trips if t.start.date() == day.date and t.returns > t.leaves]
+    return _home_spans(start, max(min([end, *leaves]), start), away)
+
+
+def _night_capacity_pct(spans: Sequence[tuple[datetime, datetime]], p: Params) -> float | None:
+    """What the night charge can add in ``spans`` at the learned rate (None: no rate, no cap)."""
+    hours = sum((end - start).total_seconds() for start, end in spans) / 3600
+    if hours <= 0:
+        return 0.0
     if p.night_gain_pct <= 0:
         return None
-    start, end = _night_window(day, p, night_end)
-    hours = max((end - start).total_seconds() / 3600, 0.0)
     return p.night_gain_pct if hours == NIGHT_WINDOW_HOURS else p.night_gain_pct * hours / NIGHT_WINDOW_HOURS
+
+
+def _charge_end(spans: Sequence[tuple[datetime, datetime]], hours: float) -> datetime:
+    """When ``hours`` of charging inside ``spans`` are done."""
+    left = timedelta(hours=hours)
+    for start, end in spans:
+        if left <= end - start:
+            return start + left
+        left -= end - start
+    return spans[-1][1]
 
 
 def _iso(moment: datetime) -> str:
     return moment.isoformat(timespec="minutes")
 
 
-def _estimate(first: DaySummary, goal: float, p: Params) -> tuple[float, float | None, str | None, bool]:
+def _estimate(first: DaySummary, goal: float, p: Params, plug_in: datetime) -> tuple[float, float | None, str | None, bool]:
     """Tonight's best case, the car limit it used, the line that says what it assumes and whether the limit cuts it.
 
     Away or unplugged at plan time, the limit read is not trusted (BLE unknown, Fleet stale): no cap, the line names
@@ -249,7 +287,7 @@ def _estimate(first: DaySummary, goal: float, p: Params) -> tuple[float, float |
     charging = first.grid_kwh > 0
     if p.car_home is False or p.car_plugged is False:
         where = "away" if p.car_home is False else "not plugged in"
-        line = (f"car {where} at plan time: estimate assumes plug-in at {p.charge_start:%H:%M}"
+        line = (f"car {where} at plan time: estimate assumes plug-in at {plug_in:%H:%M}"
                 " and the car limit at the goal")
         return first.grid_to_pct, None, line if charging else None, False
     limit = p.car_limit_pct
@@ -308,14 +346,15 @@ def plan(days: Sequence[Day], soc_pct: float, p: Params) -> PlanResult:
     solar_target = max(floor, min(p.solar_limit_pct, p.night_cap_pct) - credit_pct[0])
 
     # Feasibility counts no solar: each later night adds at most night_gain_pct (fail-safe: more grid, never less),
-    # and no more than the learned rate delivers before night_end.
-    night_cap = _night_capacity_pct(horizon[0].date, p, night_end)
-    night_gain = p.night_gain_pct if night_cap is None else night_cap
+    # and no more than the learned rate delivers while the car is home, before night_end and the day's first departure.
+    night_spans = [_charge_spans(d, p, night_end, away) for d in horizon]
+    night_caps = [_night_capacity_pct(spans, p) for spans in night_spans]
+    night_gains = [p.night_gain_pct if c is None else c for c in night_caps]
     need = [min(max(p.min_target_pct, t + p.surplus_margin_pct), p.max_target_pct) for t in trips_pct]
     required = [0.0] * len(horizon)
     required[-1] = need[-1]
     for i in range(len(horizon) - 2, -1, -1):
-        end_needed = max(required[i + 1] - night_gain, 0.0)
+        end_needed = max(required[i + 1] - night_gains[i + 1], 0.0)
         required[i] = min(max(need[i], end_needed + trips_pct[i]), p.max_target_pct)
     # The night cap is strict: the real need stays in trips_need, the written numbers stop at the cap.
     trips_need = min(_ceil_step(required[0], p.round_step_pct), p.max_target_pct)
@@ -333,7 +372,8 @@ def plan(days: Sequence[Day], soc_pct: float, p: Params) -> PlanResult:
         goal = target if i == 0 else min(_ceil_step(required[i], p.round_step_pct), cap)
         grid_pct = max(goal - morning, 0.0)
         if i > 0:
-            grid_pct = max(min(grid_pct, night_gain), 0.0)
+            grid_pct = max(min(grid_pct, night_gains[i]), 0.0)
+        night_cap = night_caps[i]
         capped = night_cap is not None and grid_pct > night_cap
         if capped:
             grid_pct = night_cap
@@ -342,11 +382,11 @@ def plan(days: Sequence[Day], soc_pct: float, p: Params) -> PlanResult:
         grid_to = morning + grid_pct
         grid_start = grid_end = None
         if grid_pct > 0:
-            grid_start = _night_start(d.date, p)
+            grid_start = night_spans[i][0][0]
             if capped:
-                grid_end = _night_window(d.date, p, night_end)[1]
+                grid_end = night_spans[i][-1][1]
             elif p.night_gain_pct > 0:
-                grid_end = grid_start + timedelta(hours=grid_pct / p.night_gain_pct * NIGHT_WINDOW_HOURS)
+                grid_end = _charge_end(night_spans[i], grid_pct / p.night_gain_pct * NIGHT_WINDOW_HOURS)
         if i == 0:
             finish = grid_end
         solar_kwh = min(credit_kwh[i], max(max(p.solar_limit_pct, grid_to) - grid_to, 0.0) / 100 * p.battery_kwh)
@@ -379,13 +419,21 @@ def plan(days: Sequence[Day], soc_pct: float, p: Params) -> PlanResult:
             car_home=car_home[i],
         ))
 
-    estimate, car_limit, estimate_line, limit_cuts = _estimate(rows[0], target, p)
+    tonight = night_spans[0]
+    plug_in = tonight[0][0] if tonight else _night_start(horizon[0].date, p)
+    estimate, car_limit, estimate_line, limit_cuts = _estimate(rows[0], target, p, plug_in)
     warnings: list[str] = []
     for row in rows:
         if row.note == NOTE_TRIPS_EXCEED:
             warnings.append(f"{row.weekday}: trips exceed the battery: plan a charging stop")
     if stop is not None and not limit_cuts:
-        warnings.append(f"car stops at {night_end:%H:%M}: up to about {stop[0]:.0f}%, goal {stop[1]:.0f}%")
+        if not tonight:
+            head = "car away all night"
+        elif tonight[-1][1] < _night_window(horizon[0].date, p, night_end)[1]:
+            head = f"car leaves at {tonight[-1][1]:%H:%M}"
+        else:
+            head = f"car stops at {night_end:%H:%M}"
+        warnings.append(f"{head}: up to about {stop[0]:.0f}%, goal {stop[1]:.0f}%")
     if estimate_line is not None:
         warnings.append(estimate_line)
     if over_cap:

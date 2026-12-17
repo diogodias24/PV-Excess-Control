@@ -54,8 +54,8 @@ class TestRegistration:
         with patch.object(TripCoordinator, "async_refresh", new_callable=AsyncMock) as refresh, \
                 patch.object(TripCoordinator, "async_first_plan", new_callable=AsyncMock) as first:
             await action(None)
-        refresh.assert_awaited_once()
-        first.assert_not_awaited()
+        first.assert_awaited_once()  # the one with retries: a calendar hiccup at 20:55 must not cost the night
+        refresh.assert_not_awaited()
 
     async def test_service_is_registered_once_for_two_entries(self):
         hass = MockHass()
@@ -88,12 +88,12 @@ class TestRegistration:
 class TestHandler:
     async def test_refreshes_every_trip_coordinator_only(self):
         one, two = MagicMock(spec=TripCoordinator), MagicMock(spec=TripCoordinator)
-        one.async_refresh, two.async_refresh = AsyncMock(), AsyncMock()
+        one.async_first_plan, two.async_first_plan = AsyncMock(), AsyncMock()
         hass = MockHass()
         hass.data[DOMAIN] = {"a": object(), "a_trip": one, "b_config_snapshot": {"x": 1}, "b_trip": two}
         await _async_trip_plan_refresh(hass, MagicMock())
-        one.async_refresh.assert_awaited_once()
-        two.async_refresh.assert_awaited_once()
+        one.async_first_plan.assert_awaited_once()
+        two.async_first_plan.assert_awaited_once()
 
     async def test_nothing_set_up_is_a_no_op(self):
         await _async_trip_plan_refresh(MockHass(), MagicMock())

@@ -147,7 +147,7 @@
           "notify_appliance_off": "Send a notification when an appliance is turned off by the integration.",
           "notify_daily_summary": "Send a daily summary notification at midnight with energy stats.",
           "trip_calendar_entity": "Calendar the night-charge trip planner reads for the next 7 days. Leave empty to switch the planner off. The planner needs a set of helpers and sensors with fixed names: see the trip planner documentation first.",
-          "trip_waze_entry_id": "Waze Travel Time entry used for route distances. Without it, distances are straight-line estimates.",
+          "trip_waze_entry_id": "Waze Travel Time entry used for route distances. The coordinates of home and of calendar places are sent to Waze. Without it, distances are straight-line estimates.",
           "trip_origin_entity": "Entity with the home position (zone, tracker or person). Default: zone.home."
         }
       }
@@ -557,7 +557,7 @@
           "notify_appliance_off": "Send a notification when an appliance is turned off by the integration.",
           "notify_daily_summary": "Send a daily summary notification at midnight with energy stats.",
           "trip_calendar_entity": "Calendar the night-charge trip planner reads for the next 7 days. Leave empty to switch the planner off. The planner needs a set of helpers and sensors with fixed names: see the trip planner documentation first.",
-          "trip_waze_entry_id": "Waze Travel Time entry used for route distances. Without it, distances are straight-line estimates.",
+          "trip_waze_entry_id": "Waze Travel Time entry used for route distances. The coordinates of home and of calendar places are sent to Waze. Without it, distances are straight-line estimates.",
           "trip_origin_entity": "Entity with the home position (zone, tracker or person). Default: zone.home."
         }
       }
@@ -594,7 +594,7 @@
   "services": {
     "trip_plan_refresh": {
       "name": "Refresh trip plan",
-      "description": "Recompute the night-charge trip plan now (it also runs daily at 20:55)."
+      "description": "Recompute the night-charge trip plan now (it also runs daily at 20:55). Only the trip sensors change."
     }
   }
 }

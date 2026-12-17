@@ -40,6 +40,12 @@ CUMULATIVE = [sum(RETRY_DELAYS[: i + 1]) for i in range(len(RETRY_DELAYS))]
 
 
 @pytest.fixture(autouse=True)
+def _no_service_timeout(monkeypatch):
+    """Moving the fake clock also fires asyncio timeouts; the slow services here are meant to be slow."""
+    monkeypatch.setattr(trip_module, "SERVICE_TIMEOUT_S", 10**7)
+
+
+@pytest.fixture(autouse=True)
 def _unload_like_ha(hass: HomeAssistant):
     """Setup stops the retry on unload; the tests do the same so no timer outlives them."""
     yield
@@ -562,7 +568,8 @@ class TestStopDetails:
 
         def spy(hass_, entities, action):
             unsub = MagicMock(side_effect=real(hass_, entities, action))
-            unsubs.append(unsub)
+            if entities == [CALENDAR]:
+                unsubs.append(unsub)
             return unsub
 
         monkeypatch.setattr(trip_module, "async_track_state_change_event", spy)

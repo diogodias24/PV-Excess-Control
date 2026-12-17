@@ -19,7 +19,7 @@ Store the three counters per appliance, with the local date they belong to, in a
 - **Save**: debounced `async_delay_save` (60 s), armed from the controller cycle only when the values changed and no write is pending, so a hard crash loses at most about 90 s. Written at once on unload (this covers reloads) and on `EVENT_HOMEASSISTANT_STOP`.
 - **Midnight**: `reset_daily()` sets the counters' date to the new day and schedules a save, so the store is overwritten with zeros. If HA is down at midnight, the date check on restore does the reset.
 - **Reload rule**: the data is not in `config_entry.data`, so saving never calls `async_update_entry` and never triggers the reload logic in `_async_update_listener`. `_RUNTIME_STATE_KEYS` is unchanged on purpose. A test asserts no entry update.
-- **Pure core**: serialising and validating lives in `daily_counters.py` (no HA imports). `optimizer.py` and `planner.py` are untouched; the optimizer already behaves correctly when handed the right `runtime_today`.
+- **Pure core**: serialising and validating lives in `daily_counters.py` (no HA imports). This decision needed no change in `optimizer.py` or `planner.py`; the optimizer already behaves correctly when handed the right `runtime_today`.
 
 ## Audit of the other in-memory state
 Question for each: does it change min/max runtime, activations or a deadline decision?
