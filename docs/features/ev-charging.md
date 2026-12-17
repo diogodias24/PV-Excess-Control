@@ -53,7 +53,7 @@ Configure the target SoC per appliance when adding or editing the EV charger in 
 
 ## Deadline Scheduling
 
-When a **Schedule Deadline** is set (e.g. `07:00`), the planner guarantees the EV reaches its **Min Daily Runtime** by that time.
+When a **Schedule Deadline** is set (e.g. `07:00`), the planner aims for the EV to reach its **Min Daily Runtime** by that time. The grid import limit comes first: while the house leaves no room under it, the car waits or stops, and can miss the deadline.
 
 The planner:
 1. Calculates how much runtime remains to meet the minimum

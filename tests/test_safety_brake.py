@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
+
+import pytest
 
 from custom_components.pv_excess_control.models import (
     Action,
     ApplianceConfig,
+    ApplianceState,
     ControlDecision,
     OptimizerResult,
     PowerState,
@@ -17,6 +20,20 @@ from custom_components.pv_excess_control.const import (
     CONF_GRID_IMPORT_CAP_W,
     CONF_PV_DROP_THRESHOLD_W,
 )
+
+
+@pytest.fixture
+def coordinator_factory(coordinator_factory):
+    """Coordinators with the car running at 32 A."""
+    def build(**kwargs):
+        coordinator = coordinator_factory(**kwargs)
+        coordinator.appliance_states = {"tesla": ApplianceState(
+            appliance_id="tesla", is_on=True, current_power=7360.0, current_amperage=32.0,
+            runtime_today=timedelta(), energy_today=0.0, last_state_change=None,
+            ev_connected=None,
+        )}
+        return coordinator
+    return build
 
 
 def _make_power_state(
@@ -115,7 +132,7 @@ class TestSafetyBrake:
     """Test the safety brake functionality."""
 
     def test_grid_cap_exceeded_reduces_current(self, coordinator_factory) -> None:
-        """When grid import exceeds cap, EV current is reduced to minimum."""
+        """When grid import exceeds cap, EV current is reduced to what fits under it."""
         coordinator = coordinator_factory(
             config_data={
                 CONF_GRID_IMPORT_CAP_W: 5000,  # 5 kW cap
@@ -143,8 +160,9 @@ class TestSafetyBrake:
         # Apply safety brake
         coordinator._apply_safety_brake(result, power_state)
 
-        # Verify current was reduced to minimum
-        assert result.decisions[0].target_current == 6.0
+        # Verify current was reduced to what fits
+        # 7360 W car, 1000 W over the cap: 27 A fit
+        assert result.decisions[0].target_current == 27.0
         assert "Safety brake" in result.decisions[0].reason
         assert "grid cap exceeded" in result.decisions[0].reason
 
@@ -352,7 +370,8 @@ class TestSafetyBrake:
 
         coordinator._apply_safety_brake(result, power_state)
 
-        assert result.decisions[0].target_current == 6.0
+        # 7360 W car, 1000 W over the cap: 27 A fit
+        assert result.decisions[0].target_current == 27.0
         assert "Safety brake" in result.decisions[0].reason
         assert "grid cap exceeded" in result.decisions[0].reason
 
@@ -428,9 +447,9 @@ class TestSafetyBrake:
         # Verify current was NOT reduced (both triggers disabled)
         assert result.decisions[0].target_current == 32.0
 
-    def test_grid_cap_remaps_on_decision_to_min_current(self, coordinator_factory) -> None:
+    def test_grid_cap_remaps_on_decision_to_a_lower_current(self, coordinator_factory) -> None:
         """An Action.ON turn-on decided during a grid-cap emergency must be
-        converted to a SET_CURRENT(min) so the emergency actually limits
+        converted to a lower SET_CURRENT so the emergency actually limits
         power instead of turning the appliance on unthrottled.
         """
         coordinator = coordinator_factory(
@@ -456,7 +475,8 @@ class TestSafetyBrake:
         coordinator._apply_safety_brake(result, power_state)
 
         assert result.decisions[0].action == Action.SET_CURRENT
-        assert result.decisions[0].target_current == 6.0
+        # 7360 W car, 1000 W over the cap: 27 A fit
+        assert result.decisions[0].target_current == 27.0
         assert "Safety brake" in result.decisions[0].reason
 
     def test_grid_cap_keeps_set_current_bypass_flag(self, coordinator_factory) -> None:
@@ -485,6 +505,7 @@ class TestSafetyBrake:
 
         coordinator._apply_safety_brake(result, power_state)
 
-        assert result.decisions[0].target_current == 6.0
+        # 7360 W car, 1000 W over the cap: 27 A fit
+        assert result.decisions[0].target_current == 27.0
         # The brake's reduction must reach the device this cycle.
         assert result.decisions[0].bypasses_cooldown is True

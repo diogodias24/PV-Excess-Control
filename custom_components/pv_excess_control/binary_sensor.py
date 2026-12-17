@@ -10,7 +10,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_APPLIANCE_NAME, DOMAIN, MANUFACTURER
+from .const import CONF_APPLIANCE_NAME, DOMAIN, MANUFACTURER, MAX_HISTORY_SIZE
 from .coordinator import PvExcessCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -91,7 +91,7 @@ class ExcessAvailableBinarySensor(_PvExcessBinarySensorBase):
         # Skip None samples (sensor was unavailable that cycle).
         good = [
             ps.excess_power
-            for ps in history
+            for ps in history[-MAX_HISTORY_SIZE:]
             if ps.excess_power is not None
         ]
         if not good:

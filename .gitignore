@@ -16,3 +16,9 @@ tests/playwright/screenshots/
 package.json
 package-lock.json
 screenshot.png
+.claude/private-terms.txt
+.claude/handoff.md
+.claude/settings.local.json
+.claude/agent-memory/
+.idea/
+.coverage

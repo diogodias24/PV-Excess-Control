@@ -40,6 +40,8 @@ excess = grid_export
 ```
 (Falls back to `pv_production - load_power` when export reads zero.)
 
+Without a load sensor, nothing shows how much you import. While export reads zero, the integration then only knows that something is missing once the PV power is lower than what the running appliances draw: they are stopped or lowered at that point, later than with a load sensor. Add Load Power, or use Import/Export Power, if you can.
+
 **If neither (PV + Load only):**
 ```
 excess = pv_production - load_power

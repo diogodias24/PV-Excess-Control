@@ -19,13 +19,22 @@
 What this fork adds:
 
 - **Battery Assist (solar-led):** a per-appliance mode where the home battery covers a capped share of a dynamic-current appliance's draw (for example an EV charger) while the sun covers the rest, down to a battery SoC floor. See [ADR 0001](docs/adr/0001-battery-assist-solar-led.md).
-- **Safety brake:** running appliances are cut back to minimum current at once when grid import exceeds a cap or PV output drops sharply.
+- **Safety brake:** when grid import would exceed a cap, car current is limited to what fits under it and stays there, also with a manual override or a cheap-window target. An appliance that does not fit, counted with the one it requires, waits. If the limit is still exceeded, running appliances stop, lowest priority first, also with an unmet minimum runtime or a deadline; only "On Only" and a manual override keep one on. Without an import sensor the import is worked out from the other readings as far as they show it, including a battery that charges from the grid; a value above the cap then has to last a minute before something stops. While a reading is missing, nothing starts that might not fit. When PV output drops sharply, current goes to the minimum at once.
 - **Dynamic-current throttle:** a minimum interval and a minimum amp change limit how often the charging current is rewritten, to protect rate-limited cloud chargers. See [Dynamic Current](docs/features/dynamic-current.md).
 - **Restart interval:** a separate cooldown for turning an appliance back on, so the shed cooldown and the restart wait can be tuned independently.
 - **Battery SoC hysteresis:** after the minimum-SoC protection trips, the battery must recover by a set margin before appliances are re-allowed.
 - **Start threshold per appliance:** an optional minimum battery SoC an appliance needs before it may start.
+- **Daily counters survive restarts:** runtime, energy and activations per appliance are stored and restored the same day. See [ADR 0003](docs/adr/0003-persist-daily-counters.md).
+- **Stricter start gates:** nothing starts while the excess reading, or a battery SoC that a limit depends on, is unavailable. Running appliances go on with the power that was available at the last readings, and are lowered or stopped if that was not enough, but never raised on that. After an hour without a reading they are stopped; a restart of Home Assistant starts that hour again. Active battery protection stays on during a dropout, and preemption only starts an appliance after something was really shed.
+- **Cheap grid power keeps running:** an appliance allowed to use grid power runs through the whole cheap window instead of switching on and off, within its `max_grid_power`. Its import does not stop other appliances.
+- **Starts need the power now:** an appliance starts, or takes over from a lower-priority one, only if the power is there at this moment too, not only on average.
+- **Faster stop on sustained import:** a stop for lack of excess skips the switch interval when most readings of the last five minutes show import and the newest one still does, or the battery is more than 2 points below its start threshold.
+- **Checks what devices really do:** a charger current or battery discharge limit that the device lost or changed by itself is set again. An unavailable switch no longer counts as a start.
+- **Averaging windows in real time:** windows follow the configured controller interval instead of assuming 30 s.
+- **Start threshold as a number entity:** `Min Battery SoC to Start` can be changed by an automation without a reload.
+- **Trip planner (optional, off by default):** plans a night charge target from calendar trips and the solar forecast. See [Trip planner](docs/features/trip-planner.md).
 - **EV guards:** a not-charging guard, a car-at-home gate and an option to follow the car's own target SoC from an entity.
-- **Dependencies:** a missing state reading no longer counts as "dependency off".
+- **Dependencies:** a missing state reading no longer counts as "dependency off". An appliance waits while the one it requires may not run, for example outside its time window or after its maximum daily runtime, instead of starting it for one cycle. When the required one stops, the appliance stops with it, also before its switch interval is over.
 
 ## About
 

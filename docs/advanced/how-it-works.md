@@ -127,7 +127,7 @@ The Controller always runs real-time control. The Plan is a *guide*, not a hard 
 
 - Real excess < planned: the Controller sheds appliances immediately
 - Real excess > planned: the Controller allocates extra power by priority
-- Sensor unavailable: the Controller uses safe defaults (all appliances off)
+- Excess reading unavailable: nothing starts. Running appliances go on with the power that was available at the last readings; if that was not enough they are lowered or stopped, but a current is not raised on that. After a long outage, three readings are needed before they count again. Tariff windows, time windows, limits and battery protection keep working, and the status says that the sensor is unavailable. After one hour without a reading no sun is counted on any more and running appliances are stopped, except those with a manual override, `on_only`, an unmet minimum daily runtime or permission to use grid power at the current price
 
 Plan entries with reason `MANUAL_OVERRIDE` always win over real-time decisions.
 

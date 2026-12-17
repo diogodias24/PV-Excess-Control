@@ -122,6 +122,8 @@
         "description": "Configure global behavior, update intervals, and notification preferences.",
         "data": {
           "export_limit": "Export Limit (W)",
+          "grid_import_cap_w": "Grid Import Limit (W)",
+          "pv_drop_threshold_w": "PV Drop Threshold (W)",
           "off_threshold": "Shed Threshold (W)",
           "controller_interval": "Controller Update Interval",
           "planner_interval": "Planner Update Interval",
@@ -130,10 +132,15 @@
           "notification_service": "Notification Service",
           "notify_appliance_on": "Notify Appliance On",
           "notify_appliance_off": "Notify Appliance Off",
-          "notify_daily_summary": "Notify Daily Summary"
+          "notify_daily_summary": "Notify Daily Summary",
+          "trip_calendar_entity": "Trip planner calendar",
+          "trip_waze_entry_id": "Trip planner Waze Travel Time entry",
+          "trip_origin_entity": "Trip planner home origin"
         },
         "data_description": {
           "export_limit": "Maximum power allowed to export to the grid (0 = no limit).",
+          "grid_import_cap_w": "The most the house may import. Charging current is lowered to stay under it, and an appliance that does not fit waits. If that is not enough, appliances stop, lowest priority first, also before their minimum daily runtime or deadline is met. Only On Only and a manual override keep one on. Set it below the limit of your grid connection. 0 turns this and the PV drop check off.",
+          "pv_drop_threshold_w": "If PV output falls by more than this within a few readings while importing from the grid, charging current goes to its minimum at once. 0 turns it off.",
           "off_threshold": "Grid draw (negative watts) tolerated before the optimizer starts shedding appliances. Default: -50 W.",
           "controller_interval": "How often the controller evaluates and adjusts appliances.",
           "planner_interval": "How often the planner recalculates the daily schedule.",
@@ -142,7 +149,10 @@
           "notification_service": "HA notification service target (e.g., notify.mobile_app_phone)",
           "notify_appliance_on": "Send a notification when an appliance is turned on by the integration.",
           "notify_appliance_off": "Send a notification when an appliance is turned off by the integration.",
-          "notify_daily_summary": "Send a daily summary notification at midnight with energy stats."
+          "notify_daily_summary": "Send a daily summary notification at midnight with energy stats.",
+          "trip_calendar_entity": "Calendar the night-charge trip planner reads for the next 7 days. Leave empty to switch the planner off. The planner needs a set of helpers and sensors with fixed names: see the trip planner documentation first.",
+          "trip_waze_entry_id": "Waze Travel Time entry used for route distances. The coordinates of home and of calendar places are sent to Waze. Without it, distances are straight-line estimates.",
+          "trip_origin_entity": "Entity with the home position (zone, tracker or person). Default: zone.home."
         }
       }
     },
@@ -262,7 +272,7 @@
             "schedule_deadline": "Time by which the minimum daily runtime must be completed.",
             "start_after": "Earliest time this appliance may operate. Leave empty for no restriction.",
             "end_before": "Latest time this appliance may operate. Leave empty for no restriction.",
-            "min_battery_soc_start": "Don't start this appliance until the home battery has at least this charge level. Empty = disabled. Only blocks starting — a running appliance is not stopped.",
+            "min_battery_soc_start": "Don't start this appliance until the home battery has at least this charge level. Empty = disabled. A running appliance is not stopped by this alone, but when it has to stop for lack of excess while the battery is more than 2 points below this level, it stops without waiting for the switch interval.",
             "allow_grid_supplement": "Allow using grid power when the energy price is cheap. The price threshold can be configured below, or falls back to the global cheap price threshold.",
             "max_grid_power": "Maximum watts to draw from the grid during cheap-tariff supplementation.",
             "cheap_price_threshold": "Price threshold below which grid supplementation is allowed for this appliance. Leave empty to use the global threshold.",
@@ -372,7 +382,7 @@
             "schedule_deadline": "Time by which the minimum daily runtime must be completed.",
             "start_after": "Earliest time this appliance may operate. Leave empty for no restriction.",
             "end_before": "Latest time this appliance may operate. Leave empty for no restriction.",
-            "min_battery_soc_start": "Don't start this appliance until the home battery has at least this charge level. Empty = disabled. Only blocks starting — a running appliance is not stopped.",
+            "min_battery_soc_start": "Don't start this appliance until the home battery has at least this charge level. Empty = disabled. A running appliance is not stopped by this alone, but when it has to stop for lack of excess while the battery is more than 2 points below this level, it stops without waiting for the switch interval.",
             "allow_grid_supplement": "Allow using grid power when the energy price is cheap. The price threshold can be configured below, or falls back to the global cheap price threshold.",
             "max_grid_power": "Maximum watts to draw from the grid during cheap-tariff supplementation.",
             "cheap_price_threshold": "Price threshold below which grid supplementation is allowed for this appliance. Leave empty to use the global threshold.",
@@ -526,6 +536,8 @@
         "description": "Update global behavior, update intervals, and notification preferences.",
         "data": {
           "export_limit": "Export Limit (W)",
+          "grid_import_cap_w": "Grid Import Limit (W)",
+          "pv_drop_threshold_w": "PV Drop Threshold (W)",
           "off_threshold": "Shed Threshold (W)",
           "controller_interval": "Controller Update Interval",
           "planner_interval": "Planner Update Interval",
@@ -534,10 +546,15 @@
           "notification_service": "Notification Service",
           "notify_appliance_on": "Notify Appliance On",
           "notify_appliance_off": "Notify Appliance Off",
-          "notify_daily_summary": "Notify Daily Summary"
+          "notify_daily_summary": "Notify Daily Summary",
+          "trip_calendar_entity": "Trip planner calendar",
+          "trip_waze_entry_id": "Trip planner Waze Travel Time entry",
+          "trip_origin_entity": "Trip planner home origin"
         },
         "data_description": {
           "export_limit": "Maximum power allowed to export to the grid (0 = no limit).",
+          "grid_import_cap_w": "The most the house may import. Charging current is lowered to stay under it, and an appliance that does not fit waits. If that is not enough, appliances stop, lowest priority first, also before their minimum daily runtime or deadline is met. Only On Only and a manual override keep one on. Set it below the limit of your grid connection. 0 turns this and the PV drop check off.",
+          "pv_drop_threshold_w": "If PV output falls by more than this within a few readings while importing from the grid, charging current goes to its minimum at once. 0 turns it off.",
           "off_threshold": "Grid draw (negative watts) tolerated before the optimizer starts shedding appliances. Default: -50 W.",
           "controller_interval": "How often the controller evaluates and adjusts appliances.",
           "planner_interval": "How often the planner recalculates the daily schedule.",
@@ -546,7 +563,10 @@
           "notification_service": "HA notification service target (e.g., notify.mobile_app_phone)",
           "notify_appliance_on": "Send a notification when an appliance is turned on by the integration.",
           "notify_appliance_off": "Send a notification when an appliance is turned off by the integration.",
-          "notify_daily_summary": "Send a daily summary notification at midnight with energy stats."
+          "notify_daily_summary": "Send a daily summary notification at midnight with energy stats.",
+          "trip_calendar_entity": "Calendar the night-charge trip planner reads for the next 7 days. Leave empty to switch the planner off. The planner needs a set of helpers and sensors with fixed names: see the trip planner documentation first.",
+          "trip_waze_entry_id": "Waze Travel Time entry used for route distances. The coordinates of home and of calendar places are sent to Waze. Without it, distances are straight-line estimates.",
+          "trip_origin_entity": "Entity with the home position (zone, tracker or person). Default: zone.home."
         }
       }
     },
@@ -577,6 +597,12 @@
       "battery_assist": {
         "name": "Battery Assist"
       }
+    }
+  },
+  "services": {
+    "trip_plan_refresh": {
+      "name": "Refresh trip plan",
+      "description": "Recompute the night-charge trip plan now (it also runs daily at 20:55). Only the trip sensors change."
     }
   }
 }

@@ -533,11 +533,11 @@ class TestNumberEntities:
         num = ApplianceMinDailyRuntimeNumber(coord, "app_1", "Pool Pump")
         num.async_write_ha_state = MagicMock()
         num.hass = MagicMock()
-        num.hass.config_entries.async_update_subentry = AsyncMock()
+        num.hass.config_entries.async_update_subentry = MagicMock()
 
         await num.async_set_native_value(45.0)
 
-        num.hass.config_entries.async_update_subentry.assert_awaited_once()
+        num.hass.config_entries.async_update_subentry.assert_called_once()
         _, call_kwargs = num.hass.config_entries.async_update_subentry.call_args
         assert call_kwargs["data"]["min_daily_runtime"] == 45
 
@@ -555,11 +555,11 @@ class TestNumberEntities:
         num = ApplianceMinDailyRuntimeNumber(coord, "app_1", "Pool Pump")
         num.async_write_ha_state = MagicMock()
         num.hass = MagicMock()
-        num.hass.config_entries.async_update_subentry = AsyncMock()
+        num.hass.config_entries.async_update_subentry = MagicMock()
 
         await num.async_set_native_value(0.0)
 
-        num.hass.config_entries.async_update_subentry.assert_awaited_once()
+        num.hass.config_entries.async_update_subentry.assert_called_once()
         _, call_kwargs = num.hass.config_entries.async_update_subentry.call_args
         assert "min_daily_runtime" not in call_kwargs["data"]
 
@@ -676,11 +676,11 @@ class TestNumberEntities:
         num = ApplianceMaxDailyRuntimeNumber(coord, "app_1", "Pool Pump")
         num.async_write_ha_state = MagicMock()
         num.hass = MagicMock()
-        num.hass.config_entries.async_update_subentry = AsyncMock()
+        num.hass.config_entries.async_update_subentry = MagicMock()
 
         await num.async_set_native_value(240.0)
 
-        num.hass.config_entries.async_update_subentry.assert_awaited_once()
+        num.hass.config_entries.async_update_subentry.assert_called_once()
         _, call_kwargs = num.hass.config_entries.async_update_subentry.call_args
         assert call_kwargs["data"]["max_daily_runtime"] == 240
 
@@ -697,11 +697,11 @@ class TestNumberEntities:
         num = ApplianceMaxDailyRuntimeNumber(coord, "app_1", "Pool Pump")
         num.async_write_ha_state = MagicMock()
         num.hass = MagicMock()
-        num.hass.config_entries.async_update_subentry = AsyncMock()
+        num.hass.config_entries.async_update_subentry = MagicMock()
 
         await num.async_set_native_value(0.0)
 
-        num.hass.config_entries.async_update_subentry.assert_awaited_once()
+        num.hass.config_entries.async_update_subentry.assert_called_once()
         _, call_kwargs = num.hass.config_entries.async_update_subentry.call_args
         assert "max_daily_runtime" not in call_kwargs["data"]
 
@@ -873,15 +873,15 @@ class TestNumberEntities:
 
         # Simulate HA mutating subentry.data in place after each persist so
         # the second persist reads the lowered min, mirroring real behaviour.
-        async def _fake_update(entry, sub, *, data):
+        def _fake_update(entry, sub, *, data):
             sub.data = data
 
-        num.hass.config_entries.async_update_subentry = AsyncMock(side_effect=_fake_update)
+        num.hass.config_entries.async_update_subentry = MagicMock(side_effect=_fake_update)
 
         await num.async_set_native_value(60.0)
 
         # Called twice: once for min sibling, once for max self
-        assert num.hass.config_entries.async_update_subentry.await_count == 2
+        assert num.hass.config_entries.async_update_subentry.call_count == 2
         # The two calls, in order: min first, then max
         min_call_kwargs = num.hass.config_entries.async_update_subentry.call_args_list[0].kwargs
         max_call_kwargs = num.hass.config_entries.async_update_subentry.call_args_list[1].kwargs
@@ -892,10 +892,11 @@ class TestNumberEntities:
         assert max_call_kwargs["data"]["max_daily_runtime"] == 60
 
     @pytest.mark.asyncio
-    async def test_async_setup_entry_adds_five_entities_per_subentry(self):
-        """async_setup_entry adds priority, min, max, switch, and restart interval entities per subentry."""
+    async def test_async_setup_entry_adds_six_entities_per_subentry(self):
+        """async_setup_entry adds priority, min, max, switch, restart interval and start-SoC entities per subentry."""
         from custom_components.pv_excess_control.number import (
             ApplianceMaxDailyRuntimeNumber,
+            ApplianceMinBatterySocStartNumber,
             ApplianceMinDailyRuntimeNumber,
             AppliancePriorityNumber,
             ApplianceRestartIntervalNumber,
@@ -925,7 +926,8 @@ class TestNumberEntities:
         assert ApplianceMaxDailyRuntimeNumber in classes
         assert ApplianceSwitchIntervalNumber in classes
         assert ApplianceRestartIntervalNumber in classes
-        assert len(added) == 5
+        assert ApplianceMinBatterySocStartNumber in classes
+        assert len(added) == 6
 
 
 # ---------------------------------------------------------------------------
@@ -1170,12 +1172,12 @@ class TestApplianceSwitchIntervalNumber:
         num = ApplianceSwitchIntervalNumber(coord, "app_1", "Pool Pump")
         num.async_write_ha_state = MagicMock()
         num.hass = MagicMock()
-        num.hass.config_entries.async_update_subentry = AsyncMock()
+        num.hass.config_entries.async_update_subentry = MagicMock()
 
         await num.async_set_native_value(900.0)
 
         assert coord.appliance_switch_intervals["app_1"] == 900
-        num.hass.config_entries.async_update_subentry.assert_awaited_once()
+        num.hass.config_entries.async_update_subentry.assert_called_once()
         _, call_kwargs = num.hass.config_entries.async_update_subentry.call_args
         assert call_kwargs["data"]["switch_interval"] == 900
 
@@ -1191,7 +1193,7 @@ class TestApplianceSwitchIntervalNumber:
         num = ApplianceSwitchIntervalNumber(coord, "app_1", "Pool Pump")
         num.async_write_ha_state = MagicMock()
         num.hass = MagicMock()
-        num.hass.config_entries.async_update_subentry = AsyncMock()
+        num.hass.config_entries.async_update_subentry = MagicMock()
 
         await num.async_set_native_value(2.0)
 
@@ -1229,16 +1231,17 @@ class TestApplianceSwitchIntervalNumber:
         intervals = [e for e in added if isinstance(e, ApplianceSwitchIntervalNumber)]
         assert len(intervals) == 2
         assert {e._appliance_id for e in intervals} == {"app_1", "app_2"}
-        assert len(added) == 10
+        assert len(added) == 12
 
 
     @pytest.mark.asyncio
-    async def test_async_setup_entry_adds_five_entities_per_subentry(self):
-        """async_setup_entry adds priority, min, max, and switch_interval entities for each subentry."""
+    async def test_async_setup_entry_adds_six_entities_per_subentry(self):
+        """async_setup_entry adds the six per-appliance number entities for each subentry."""
         from custom_components.pv_excess_control.number import (
             ApplianceSwitchIntervalNumber,
             ApplianceRestartIntervalNumber,
             ApplianceMaxDailyRuntimeNumber,
+            ApplianceMinBatterySocStartNumber,
             ApplianceMinDailyRuntimeNumber,
             AppliancePriorityNumber,
             async_setup_entry,
@@ -1266,7 +1269,8 @@ class TestApplianceSwitchIntervalNumber:
         assert ApplianceMaxDailyRuntimeNumber in classes
         assert ApplianceSwitchIntervalNumber in classes
         assert ApplianceRestartIntervalNumber in classes
-        assert len(added) == 5
+        assert ApplianceMinBatterySocStartNumber in classes
+        assert len(added) == 6
 
 
 class TestApplianceRestartIntervalNumber:
@@ -1331,12 +1335,12 @@ class TestApplianceRestartIntervalNumber:
         num = ApplianceRestartIntervalNumber(coord, "app_1", "Pool Pump")
         num.async_write_ha_state = MagicMock()
         num.hass = MagicMock()
-        num.hass.config_entries.async_update_subentry = AsyncMock()
+        num.hass.config_entries.async_update_subentry = MagicMock()
 
         await num.async_set_native_value(900.0)
 
         assert coord.appliance_restart_intervals["app_1"] == 900
-        num.hass.config_entries.async_update_subentry.assert_awaited_once()
+        num.hass.config_entries.async_update_subentry.assert_called_once()
         _, call_kwargs = num.hass.config_entries.async_update_subentry.call_args
         assert call_kwargs["data"]["restart_interval"] == 900
 
@@ -1352,7 +1356,7 @@ class TestApplianceRestartIntervalNumber:
         num = ApplianceRestartIntervalNumber(coord, "app_1", "Pool Pump")
         num.async_write_ha_state = MagicMock()
         num.hass = MagicMock()
-        num.hass.config_entries.async_update_subentry = AsyncMock()
+        num.hass.config_entries.async_update_subentry = MagicMock()
 
         await num.async_set_native_value(2.0)
 

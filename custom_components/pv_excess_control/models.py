@@ -42,6 +42,7 @@ class PowerState:
     battery_power: float | None
     ev_soc: float | None
     timestamp: datetime
+    battery_discharge: float | None = None  # only while battery_power is unknown
 
 
 @dataclass
@@ -153,6 +154,7 @@ class ApplianceState:
     ev_charging: bool | None = None  # True/False if ev_charging_entity configured, None otherwise
     activations_today: int = 0
     ev_at_home: bool | None = None  # None if no home gate configured
+    power_unavailable: bool = False  # its power sensor gives no reading: current_power is 0 then
 
 
 @dataclass(frozen=True)

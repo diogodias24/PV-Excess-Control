@@ -11,6 +11,46 @@ _CHARGING_STATES = frozenset({"charging", "charging_now"})
 _UNAVAILABLE_STATES = frozenset({"unavailable", "unknown", "none", ""})
 
 
+DISCHARGE_FALLBACK_MIN = 0.0
+DISCHARGE_FALLBACK_MAX = 10.0
+
+
+def clamp_to_entity_range(
+    value: float,
+    min_attr,
+    max_attr,
+    fallback: tuple[float, float] | None = (
+        DISCHARGE_FALLBACK_MIN,
+        DISCHARGE_FALLBACK_MAX,
+    ),
+) -> float:
+    """Clamp ``value`` into a number entity's own ``min``/``max`` attributes.
+
+    A bound that is missing or not numeric falls back to ``fallback``
+    (default 0-10). ``fallback=None`` leaves that side unclamped.
+    """
+    lo = hi = None
+    try:
+        lo = float(min_attr)
+    except (TypeError, ValueError):
+        pass
+    try:
+        hi = float(max_attr)
+    except (TypeError, ValueError):
+        pass
+    if lo is not None and hi is not None and lo > hi:
+        lo = hi = None
+    if lo is None and fallback is not None:
+        lo = fallback[0]
+    if hi is None and fallback is not None:
+        hi = fallback[1]
+    if lo is not None and value < lo:
+        return lo
+    if hi is not None and value > hi:
+        return hi
+    return value
+
+
 def parse_ev_charging(hass, entity_id: str | None) -> bool | None:
     """Read an EV charging-state sensor (e.g. sensor.tesla_charging).
 

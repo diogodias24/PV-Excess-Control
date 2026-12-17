@@ -27,6 +27,23 @@ DEFAULT_NOT_DRAWING_THRESHOLD_W = 50.0
 # Stops a grid-importing charge promptly without trading away flap protection. Using the
 # averaged excess (not instantaneous) means a transient cloud dip does not trigger it.
 SHED_COOLDOWN_BYPASS_IMPORT_W = 200.0  # W of sustained import before a shed-OFF acts immediately
+# It also bypasses it when at least SHED_COOLDOWN_BYPASS_SHARE of the readings in this window
+# (seconds) show that much import, and their average does: the global average
+# (MAX_HISTORY_SIZE cycles) notices it too late. Not all readings: one gap would start over.
+# Five minutes: at two, broken clouds switched appliances off after runs of 2 minutes.
+SHED_COOLDOWN_BYPASS_WINDOW_S = 300
+SHED_COOLDOWN_BYPASS_SHARE = 0.8
+# ...or when the battery is this many percent below the appliance's min_battery_soc_start.
+SHED_COOLDOWN_BYPASS_SOC_MARGIN = 2.0
+
+# Without an excess reading running appliances go on with the power available at the last
+# readings, for at most this long. After that no sun is counted on and they are stopped.
+MAX_DROPOUT_S = 3600
+
+# Power history entries the global average uses (~30 min at 30 s intervals). The history
+# itself is longer when a short interval needs more entries for MAX_AVERAGING_WINDOW_S.
+MAX_HISTORY_SIZE = 60
+MAX_AVERAGING_WINDOW_S = 1800  # upper limit of the averaging_window field
 
 # Limits
 MIN_PRIORITY = 1
@@ -256,3 +273,22 @@ DEFAULT_PV_DROP_THRESHOLD_W = 2000  # watts; reduce EV current if PV drops by th
 # fires. Filters transient cloud dips so the brake doesn't slam dynamic-current
 # appliances to minimum on a single-sample blip.
 SAFETY_BRAKE_PV_DROP_MIN_SAMPLES = 2
+# Share of the grid import cap left free when a current is raised towards it
+GRID_CAP_RAISE_MARGIN = 0.05
+# After a stop at the grid import cap, wait this long for a new meter reading
+# before the next one: a slow meter still shows the old import.
+GRID_CAP_SETTLE_S = 60
+# Import worked out from several sensors counts as above the cap after this long:
+# one of them may be late when a load starts or a cloud passes
+DERIVED_IMPORT_CONFIRM_S = 60
+# A device may show the old value this long after a write (cloud polling)
+READBACK_GRACE_S = 300
+
+# Trip planner (night charge target from calendar trips and the solar forecast)
+CONF_TRIP_CALENDAR = "trip_calendar_entity"
+CONF_TRIP_WAZE_ENTRY = "trip_waze_entry_id"
+CONF_TRIP_ORIGIN = "trip_origin_entity"
+DEFAULT_TRIP_ORIGIN = "zone.home"
+SERVICE_TRIP_PLAN_REFRESH = "trip_plan_refresh"
+TRIP_COMPUTE_HOUR = 20
+TRIP_COMPUTE_MINUTE = 55
