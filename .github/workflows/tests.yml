@@ -38,3 +38,5 @@ jobs:
         run: python -m pip install -r '${{ matrix.requirements }}'
       - name: Run tests
         run: python -m pytest tests/ -q --tb=short
+      - name: Test the Claude Code hooks and the simulator
+        run: python -m pytest .claude -q --tb=short
