@@ -122,6 +122,8 @@
         "description": "Configure global behavior, update intervals, and notification preferences.",
         "data": {
           "export_limit": "Export Limit (W)",
+          "grid_import_cap_w": "Grid Import Limit (W)",
+          "pv_drop_threshold_w": "PV Drop Threshold (W)",
           "off_threshold": "Shed Threshold (W)",
           "controller_interval": "Controller Update Interval",
           "planner_interval": "Planner Update Interval",
@@ -137,6 +139,8 @@
         },
         "data_description": {
           "export_limit": "Maximum power allowed to export to the grid (0 = no limit).",
+          "grid_import_cap_w": "The most the house may import. Charging current is lowered to stay under it, and an appliance that does not fit waits. If that is not enough, appliances stop, lowest priority first, also before their minimum daily runtime or deadline is met. Only On Only and a manual override keep one on. Set it below the limit of your grid connection. 0 turns this and the PV drop check off.",
+          "pv_drop_threshold_w": "If PV output falls by more than this within a few readings while importing from the grid, charging current goes to its minimum at once. 0 turns it off.",
           "off_threshold": "Grid draw (negative watts) tolerated before the optimizer starts shedding appliances. Default: -50 W.",
           "controller_interval": "How often the controller evaluates and adjusts appliances.",
           "planner_interval": "How often the planner recalculates the daily schedule.",
@@ -532,6 +536,8 @@
         "description": "Update global behavior, update intervals, and notification preferences.",
         "data": {
           "export_limit": "Export Limit (W)",
+          "grid_import_cap_w": "Grid Import Limit (W)",
+          "pv_drop_threshold_w": "PV Drop Threshold (W)",
           "off_threshold": "Shed Threshold (W)",
           "controller_interval": "Controller Update Interval",
           "planner_interval": "Planner Update Interval",
@@ -547,6 +553,8 @@
         },
         "data_description": {
           "export_limit": "Maximum power allowed to export to the grid (0 = no limit).",
+          "grid_import_cap_w": "The most the house may import. Charging current is lowered to stay under it, and an appliance that does not fit waits. If that is not enough, appliances stop, lowest priority first, also before their minimum daily runtime or deadline is met. Only On Only and a manual override keep one on. Set it below the limit of your grid connection. 0 turns this and the PV drop check off.",
+          "pv_drop_threshold_w": "If PV output falls by more than this within a few readings while importing from the grid, charging current goes to its minimum at once. 0 turns it off.",
           "off_threshold": "Grid draw (negative watts) tolerated before the optimizer starts shedding appliances. Default: -50 W.",
           "controller_interval": "How often the controller evaluates and adjusts appliances.",
           "planner_interval": "How often the planner recalculates the daily schedule.",

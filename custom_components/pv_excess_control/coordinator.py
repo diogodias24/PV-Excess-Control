@@ -14,6 +14,7 @@ import dataclasses
 import logging
 import math
 import time as _time
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
@@ -127,6 +128,7 @@ from .const import (
     DEFAULT_STARTUP_GRACE_PERIOD,
     DEFAULT_SWITCH_INTERVAL,
     GRID_CAP_RAISE_MARGIN,
+    GRID_CAP_SETTLE_S,
     READBACK_GRACE_S,
     SAFETY_BRAKE_PV_DROP_MIN_SAMPLES,
     DEFAULT_DYNAMIC_CURRENT_INTERVAL,
@@ -427,6 +429,8 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # as (written, shown) per appliance id or entity: see _device_value
         self._repeated_writes: dict[str, float] = {}
         self._over_grid_cap = False  # this cycle's import is above the cap
+        self._cap_stopped: set[str] = set()  # stopped by the cap, and not on since
+        self._cap_stop: tuple[float, datetime] | None = None  # import and time of the last such stop
 
         # Appliances held below their target by the grid import cap
         self._cap_limited: set[str] = set()
@@ -922,8 +926,8 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         # 8. Run optimizer
-        try:
-            result = self.optimizer.optimize(
+        def optimize(blocked_starts: dict[str, str]) -> OptimizerResult:
+            return self.optimizer.optimize(
                 power_state=power_state_for_optimizer,
                 appliances=appliance_configs,
                 appliance_states=list(appliance_states.values()),
@@ -938,7 +942,11 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 auto_grid_charge_engaged=self._grid_charge_engaged,
                 battery_soc_configured=bool(self.config_entry.data.get(CONF_BATTERY_SOC)),
                 controller_interval=self.update_interval.total_seconds(),
+                blocked_starts=blocked_starts,
             )
+
+        try:
+            result = self._optimize_until_starts_fit(optimize, power_state)
         except Exception as err:
             _LOGGER.error("Optimizer error: %s", err)
             raise UpdateFailed(f"Optimizer error: {err}") from err
@@ -1236,7 +1244,11 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             state = self.appliance_states.get(config.id)
             switch = self.hass.states.get(config.entity_id)
             # The stored state is from the last cycle, before its switching
-            if state is not None and switch is not None and switch.state not in _OFF_STATES:
+            is_on = switch is not None and (
+                self._previous_is_on.get(config.id, False) if switch.state in _UNAVAILABLE_STATES
+                else switch.state not in _OFF_STATES
+            )
+            if state is not None and is_on:
                 # ...and the optimizer adds back what it reads now
                 measured = _parse_sensor_float(self.hass, config.actual_power_entity, power=True)
                 total += self._appliance_draw(config, dataclasses.replace(
@@ -1797,20 +1809,203 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not config or not config.dynamic_current or config.override_active:
                 continue
             min_current = config.min_current or 6.0
+            state = self.appliance_states.get(config.id)
             if (
                 decision.action == Action.ON
                 or decision.target_current is None
                 or decision.target_current > min_current
             ):
-                # Must reach the device this cycle: neither the switch cooldown
-                # nor the dynamic-current throttle may hold the reduction back.
+                # Must reach the device this cycle: the dynamic-current throttle
+                # may not hold the reduction back. A start keeps to its own rules.
                 result.decisions[i] = dataclasses.replace(
                     decision,
                     action=Action.SET_CURRENT,
                     target_current=min_current,
                     reason="Safety brake: PV drop detected - reduced to minimum current",
-                    bypasses_cooldown=True,
+                    bypasses_cooldown=decision.bypasses_cooldown or state is None or state.is_on,
                 )
+
+    def _battery_discharge(self) -> float | None:
+        """Watts the home battery delivers now; 0 without a battery, None if that is not measured."""
+        data = self.config_entry.data
+        if entity := data.get(CONF_BATTERY_POWER):
+            power = _parse_sensor_float(self.hass, entity, power=True)
+            return None if power is None else max(-power, 0.0)
+        if entity := data.get(CONF_BATTERY_DISCHARGE_POWER):
+            return _parse_sensor_float(self.hass, entity, power=True)
+        has_battery = any(data.get(key) for key in (
+            CONF_BATTERY_CHARGE_POWER, CONF_BATTERY_SOC, CONF_BATTERY_MAX_DISCHARGE_ENTITY,
+        ))
+        return None if has_battery else 0.0
+
+    def _known_import(self, power_state: PowerState) -> float | None:
+        """Grid import in W; without a sensor for it, at least what the sun and the battery do not cover."""
+        if self.config_entry.data.get(CONF_IMPORT_EXPORT) or power_state.excess_power is None:
+            return power_state.grid_import
+        discharge = self._battery_discharge()
+        if discharge is None:
+            return power_state.grid_import  # the battery may well cover it
+        return max(power_state.grid_import or 0.0, -power_state.excess_power - discharge, 0.0)
+
+    def _is_applied(self, decision: ControlDecision, config: ApplianceConfig) -> bool:
+        """Whether a switch decided this cycle really happens: no interval in the way, switch available."""
+        state = self.appliance_states.get(config.id)
+        switch = self.hass.states.get(config.entity_id)
+        if state is None or switch is None or switch.state == STATE_UNAVAILABLE:
+            return False
+        return decision.bypasses_cooldown or not self.optimizer._held_by_interval(config, state)
+
+    def _lost_discharge(self, limit: float) -> float:
+        """Watts the battery delivers now and would not with this discharge limit."""
+        entity = self.hass.states.get(self.config_entry.data.get(CONF_BATTERY_MAX_DISCHARGE_ENTITY) or "")
+        if entity is None or entity.state == STATE_UNAVAILABLE:
+            return 0.0  # the limit cannot be set
+        return max((self._battery_discharge() or 0.0) - limit, 0.0)
+
+    def _import_without_switching(self, result: OptimizerResult, power_state: PowerState, grid_import: float) -> float:
+        """Net import before the decisions, plus what the battery stops delivering because of them."""
+        net = grid_import - (power_state.grid_export or 0.0)
+        if grid_import <= 0 and (power_state.excess_power or 0.0) > 0:
+            # A surplus without an export reading, or one the battery takes and leaves to a load
+            net = min(net, -power_state.excess_power)
+        action = result.battery_discharge_action
+        if action.should_limit and action.max_discharge_watts is not None:
+            net += self._lost_discharge(action.max_discharge_watts)
+        return net
+
+    def _optimize_until_starts_fit(
+        self, optimize: Callable[[dict[str, str]], OptimizerResult], power_state: PowerState,
+    ) -> OptimizerResult:
+        """Run the optimizer; again without each start that cannot happen or exceeds the grid import cap.
+
+        Again, not just a corrected decision: what an appliance needs (its
+        dependency, the battery held back) and what had to stop for it follow
+        from its start.
+        """
+        self._cap_stopped = {i for i in self._cap_stopped if (s := self.appliance_states.get(i)) and not s.is_on}
+
+        def run(blocked_starts: dict[str, str]) -> OptimizerResult:
+            result = optimize(blocked_starts)
+            for i, decision in enumerate(result.decisions):
+                # A deadline skips the restart interval, but not after a stop by the
+                # cap: with a house load around it, it would start and stop in turns.
+                if decision.appliance_id in self._cap_stopped and not decision.overrides_plan:
+                    result.decisions[i] = dataclasses.replace(decision, bypasses_cooldown=False)
+            return result
+
+        result = run({})
+        first_action = result.battery_discharge_action
+        cap_w = self.config_entry.data.get(CONF_GRID_IMPORT_CAP_W, DEFAULT_GRID_IMPORT_CAP_W)
+        grid_import = self._known_import(power_state) if cap_w > 0 else None
+        blocked: dict[str, str] = {}
+        while True:
+            start, reason = self._start_without_effect(result), "Waiting: cannot be switched on yet"
+            if start in (None, *blocked) and grid_import is not None:
+                start = self._start_over_cap(result, power_state, grid_import, cap_w)
+                reason = f"Waiting: would exceed the grid import cap ({cap_w:.0f}W)"
+            if start in (None, *blocked):
+                break
+            blocked[start] = reason
+            result = run(blocked)
+        if blocked and self._battery_discharge() is None and first_action.should_limit:
+            # What the battery gives is not known. Released, it would hide the house
+            # load, the start would seem to fit, and block the battery again.
+            result.battery_discharge_action = first_action
+        return result
+
+    def _start_without_effect(self, result: OptimizerResult) -> str | None:
+        """A start that is held back but would switch on the appliance it needs, or that cannot get it."""
+        for decision in result.decisions:
+            config = self._get_appliance_config_by_id(decision.appliance_id)
+            if config is None or decision.action not in (Action.SET_CURRENT, Action.ON):
+                continue
+            state = self.appliance_states.get(config.id)
+            needs = self.appliance_states.get(config.requires_appliance or "")
+            needs_config = self._get_appliance_config_by_id(config.requires_appliance or "")
+            if (
+                state is None or state.is_on or config.override_active
+                or needs is None or needs.is_on or needs_config is None
+            ):
+                continue
+            needs_switch = self.hass.states.get(needs_config.entity_id)
+            if (
+                not self._is_applied(decision, config)
+                or needs_switch is None or needs_switch.state == STATE_UNAVAILABLE
+            ):
+                return config.id
+        return None
+
+    def _start_over_cap(
+        self, result: OptimizerResult, power_state: PowerState, grid_import: float, cap_w: float,
+    ) -> str | None:
+        """The highest-priority start that does not fit under the cap, None if all do.
+
+        A start counts with the dependency it brings along, and may push
+        lower-priority cars down to their minimum current. A manual override is
+        a command: it starts anyway, and only its current is limited.
+        """
+        exceeded = grid_import > cap_w
+        cap_w *= 1 - GRID_CAP_RAISE_MARGIN
+        volts = self.optimizer.grid_voltage
+        expected = self._import_without_switching(result, power_state, grid_import)
+        room: list[tuple[int, float]] = []  # (priority, watts a car can be lowered by)
+        starts: list[tuple[int, int, ApplianceConfig, ControlDecision]] = []
+        for i, decision in enumerate(result.decisions):
+            config = self._get_appliance_config_by_id(decision.appliance_id)
+            state = self.appliance_states.get(decision.appliance_id)
+            if config is None or state is None:
+                continue
+            draw = self._appliance_draw(config, state)
+            if decision.action == Action.OFF:
+                # Over the cap, a stop does not wait for the switch interval
+                if exceeded or self._is_applied(decision, config):
+                    expected -= draw
+            elif state.is_on:
+                if config.dynamic_current and draw > 0:
+                    per_amp = volts * max(config.phases, 1)
+                    planned = draw
+                    if decision.target_current is not None and draw / per_amp > decision.target_current:
+                        planned = decision.target_current * per_amp  # lowered anyway
+                    expected += planned - draw
+                    room.append((config.priority, max(planned - (config.min_current or 6.0) * per_amp, 0.0)))
+            elif decision.action != Action.IDLE and self._is_applied(decision, config):
+                starts.append((config.priority, i, config, decision))
+        start_by_id = {config.id: (config, decision) for _, _, config, decision in starts}
+        needed = {config.requires_appliance for config, _ in start_by_id.values()}
+        counted: set[str] = set()
+
+        def watts(config: ApplianceConfig, decision: ControlDecision) -> tuple[float, float]:
+            """(least, planned) watts of a start."""
+            if not config.dynamic_current:
+                return config.nominal_power, config.nominal_power
+            per_amp = volts * max(config.phases, 1)
+            least = (config.min_current or 6.0) * per_amp
+            return least, max((decision.target_current or config.max_current) * per_amp, least)
+
+        for priority, _, config, decision in sorted(starts, key=lambda s: s[:2]):
+            if config.id in needed:
+                continue  # counted with the appliance that needs it
+            least, planned = watts(config, decision)
+            needs = config.requires_appliance
+            while needs in start_by_id and needs not in counted:
+                counted.add(needs)
+                dep_config, dep_decision = start_by_id[needs]
+                dep_least, dep_planned = watts(dep_config, dep_decision)
+                least, planned = least + dep_least, planned + dep_planned
+                needs = dep_config.requires_appliance
+            lowered = sum(w for other, w in room if other > priority)
+            if (
+                not result.battery_discharge_action.should_limit and self._latest_tariff is not None
+                and self.optimizer._grid_allowed(config, self._latest_tariff)
+            ):
+                # Once it runs, it counts as a load on cheap grid power and holds the battery back
+                least += self._lost_discharge(0.0)
+            if not config.override_active and expected - lowered + least > cap_w:
+                return config.id
+            expected += planned
+            if config.dynamic_current:
+                room.append((priority, planned - least))
+        return None
 
     def _limit_to_grid_cap(
         self, result: OptimizerResult, power_state: PowerState, cap_w: float,
@@ -1823,35 +2018,40 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         gives way first. A raise leaves GRID_CAP_RAISE_MARGIN free, so that
         small changes of the house load do not move the current.
 
-        Appliances on cheap grid power are not shed for their import, so the cap
-        has to: one that does not fit under it does not start, and when cars at
-        their minimum are not enough, the lowest priority stops.
+        When cars at their minimum are not enough, the lowest priority stops,
+        also with an unmet minimum runtime: the cap protects the connection.
+        Starts that do not fit never get here (_optimize_until_starts_fit).
         """
-        self._over_grid_cap = power_state.grid_import is not None and power_state.grid_import > cap_w
-        if power_state.grid_import is None:
+        grid_import = self._known_import(power_state)
+        self._over_grid_cap = grid_import is not None and grid_import > cap_w
+        if grid_import is None:
             return
         exceeded = self._over_grid_cap
-        on_grid = {
-            d.appliance_id for d in result.decisions
-            if d.action in (Action.SET_CURRENT, Action.ON) and not d.overrides_plan
-            and "grid supplement" in d.reason.lower()
-        }
-        expected = power_state.grid_import - (power_state.grid_export or 0.0)
+        expected = self._import_without_switching(result, power_state, grid_import)
         cars = []
         for i, decision in enumerate(result.decisions):
             config = self._get_appliance_config_by_id(decision.appliance_id)
-            if exceeded and decision.action == Action.OFF and config:
-                # Over the cap now: a stop does not wait for the switch interval
-                result.decisions[i] = dataclasses.replace(decision, bypasses_cooldown=True)
-                expected -= self._appliance_draw(config, self.appliance_states.get(config.id))
+            if not config:
+                continue
+            state = self.appliance_states.get(config.id)
+            running = state is not None and state.is_on
+            draw = self._appliance_draw(config, state)
+            if decision.action == Action.OFF:
+                if exceeded:
+                    # Over the cap now: a stop does not wait for the switch interval
+                    decision = result.decisions[i] = dataclasses.replace(decision, bypasses_cooldown=True)
+                if self._is_applied(decision, config):
+                    expected -= draw
+                continue
             if decision.action not in (Action.SET_CURRENT, Action.ON):
                 continue
-            if not config or not config.dynamic_current:
+            if not running and not self._is_applied(decision, config):
+                continue  # reserves nothing
+            if not config.dynamic_current:
+                if not running:
+                    expected += config.nominal_power
                 continue
-            state = self.appliance_states.get(decision.appliance_id)
-            running = state is not None and state.is_on
             per_amp = self.optimizer.grid_voltage * max(config.phases, 1)
-            draw = self._appliance_draw(config, state)
             present = 0.0
             if running:
                 present = (
@@ -1867,22 +2067,24 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 planned = min(draw, target * per_amp)
             else:
                 planned = draw  # it may well draw less than its setting
+            if running and draw <= 0:
+                planned = 0.0  # a sleeping car must not cost another one its power
             expected += planned - draw
             cars.append((i, config, running, per_amp, draw, present, target, planned))
 
         raise_cap = cap_w * (1 - GRID_CAP_RAISE_MARGIN)
-        blocked = self._block_starts_over_cap(result, cars, on_grid, expected, raise_cap, cap_w)
-        expected += blocked[1]
-        cars = [car for car in cars if car[1].id not in blocked[0]]
         for i, config, running, per_amp, draw, present, target, planned in sorted(
             cars, key=lambda car: -car[1].priority
         ):
             decision = result.decisions[i]
             raising = target > present
+            asleep = running and draw <= 0
             if exceeded and running and target < present:
                 # Over the cap now: the throttle must not hold the reduction back
                 decision = result.decisions[i] = dataclasses.replace(decision, bypasses_cooldown=True)
-            if expected <= (raise_cap if raising else cap_w):
+            # A sleeping car may wake at the current it is given
+            wanted = expected + (target * per_amp if asleep and raising else 0.0)
+            if wanted <= (raise_cap if raising else cap_w):
                 if not raising:
                     self._cap_limited.discard(config.id)
                 elif running and config.id in self._cap_limited:
@@ -1890,6 +2092,9 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # dynamic-current throttle applies, for an override too.
                     result.decisions[i] = dataclasses.replace(decision, bypasses_cooldown=False)
                 continue
+            min_current = config.min_current or 6.0
+            if not raising and draw <= min_current * per_amp:
+                continue  # draws no more than at its minimum: nothing to gain
             others = expected - planned
             step = config.current_step or 1.0
 
@@ -1900,16 +2105,17 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 amps = max(present, fits(raise_cap))
             else:
                 amps = fits(cap_w)
-            amps = max(min(amps, target), config.min_current or 6.0)
+            amps = max(min(amps, target), min_current)
             self._cap_limited.add(config.id)
             if decision.action == Action.SET_CURRENT and amps >= target:
                 continue  # already at its minimum
-            expected = others + (draw if amps == present else amps * per_amp)
+            if not asleep:
+                expected = others + (amps * per_amp if amps > present else min(draw, amps * per_amp))
             if exceeded:
                 _LOGGER.warning(
                     "Safety brake activated: grid cap exceeded (grid_import=%.0fW, cap=%.0fW). "
                     "%s limited to %.1fA.",
-                    power_state.grid_import, cap_w, config.name, amps,
+                    grid_import, cap_w, config.name, amps,
                 )
                 reason = f"Safety brake: grid cap exceeded - limited to {amps:.1f}A"
             else:
@@ -1924,76 +2130,45 @@ class PvExcessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 bypasses_cooldown=amps < present if running else decision.bypasses_cooldown,
             )
 
-        if not exceeded:
-            return
-        configs = [self._get_appliance_config_by_id(i) for i in on_grid]
-        for config in sorted((c for c in configs if c), key=lambda c: -c.priority):
-            state = self.appliance_states.get(config.id)
-            needed = any(
-                other is not None and other.requires_appliance == config.id
-                and d.action in (Action.SET_CURRENT, Action.ON)
-                for d in result.decisions for other in (self._get_appliance_config_by_id(d.appliance_id),)
-            )
-            if expected <= cap_w or state is None or not state.is_on or config.on_only or needed:
+        if exceeded:
+            self._stop_over_cap(result, grid_import, expected, cap_w)
+
+    def _stop_over_cap(self, result: OptimizerResult, grid_import: float, expected: float, cap_w: float) -> None:
+        """Stop running appliances until the import fits under the cap.
+
+        Lowest priority first, but nothing that an appliance still running needs.
+        """
+        if self._cap_stop and self._cap_stop[0] == grid_import and _seconds_since(self._cap_stop[1]) < GRID_CAP_SETTLE_S:
+            return  # the meter does not show the last stop yet
+        running: dict[str, tuple[ApplianceConfig, int, float]] = {}
+        for i, decision in enumerate(result.decisions):
+            config = self._get_appliance_config_by_id(decision.appliance_id)
+            if config is None or decision.action not in (Action.SET_CURRENT, Action.ON):
                 continue
-            i, decision = next((i, d) for i, d in enumerate(result.decisions) if d.appliance_id == config.id)
+            state = self.appliance_states.get(config.id)
+            if not (state is not None and state.is_on) and not self._is_applied(decision, config):
+                continue  # does not start: it needs nothing
             draw = self._appliance_draw(config, state)
             if decision.target_current is not None:
                 draw = min(draw, decision.target_current * self.optimizer.grid_voltage * max(config.phases, 1))
+            running[config.id] = (config, i, draw)
+        while expected > cap_w:
+            needed = {config.requires_appliance for config, _, _ in running.values()}
+            stoppable = [
+                r for r in running.values()
+                if r[2] > 0 and r[0].id not in needed and not r[0].on_only and not r[0].override_active
+            ]
+            if not stoppable:
+                return
+            config, i, draw = max(stoppable, key=lambda r: r[0].priority)
+            del running[config.id]
             expected -= draw
+            self._cap_stopped.add(config.id)
+            self._cap_stop = (grid_import, datetime.now())
             result.decisions[i] = dataclasses.replace(
-                decision, action=Action.OFF, target_current=None, bypasses_cooldown=True,
+                result.decisions[i], action=Action.OFF, target_current=None, bypasses_cooldown=True,
                 reason=f"Stopped: grid import above the cap ({cap_w:.0f}W)",
             )
-
-    def _block_starts_over_cap(
-        self, result: OptimizerResult, cars: list[tuple], on_grid: set[str],
-        expected: float, raise_cap: float, cap_w: float,
-    ) -> tuple[set[str], float]:
-        """Cancel starts on grid power that do not fit; returns their ids and the change of ``expected``.
-
-        A start may push lower-priority cars down to their minimum current.
-        """
-        planned = {car[1].id: (car[1], car[3], car[7]) for car in cars}
-        starts = []
-        for i, decision in enumerate(result.decisions):
-            state = self.appliance_states.get(decision.appliance_id)
-            config = self._get_appliance_config_by_id(decision.appliance_id)
-            if config and config.id in on_grid and not (state is not None and state.is_on):
-                starts.append((config.priority, i, config))
-        before = expected
-        expected -= sum(planned[c.id][2] for _, _, c in starts if c.id in planned)
-        blocked: set[str] = set()
-        starting = {config.id for _, _, config in starts}
-        for _, i, config in sorted(starts, key=lambda s: s[:2]):
-            room = sum(
-                max(watts - (other.min_current or 6.0) * per_amp, 0.0)
-                for other, per_amp, watts in planned.values()
-                if other.priority > config.priority and other.id not in starting
-            )
-            least = full = config.nominal_power
-            if config.id in planned:
-                _, per_amp, full = planned[config.id]
-                least = (config.min_current or 6.0) * per_amp
-            if expected - room + least <= raise_cap:
-                expected += full
-                continue
-            blocked.add(config.id)
-            result.decisions[i] = dataclasses.replace(
-                result.decisions[i], action=Action.IDLE, target_current=None,
-                reason=f"Waiting: would exceed the grid import cap ({cap_w:.0f}W)",
-            )
-            for j, d in enumerate(result.decisions):
-                state = self.appliance_states.get(d.appliance_id)
-                if (
-                    d.appliance_id == config.requires_appliance and d.action == Action.ON
-                    and d.reason == f"Started as dependency for {config.name}"
-                    and not (state is not None and state.is_on)
-                ):
-                    result.decisions[j] = dataclasses.replace(
-                        d, action=Action.IDLE, reason="Start cancelled: the appliance that needs it is not starting",
-                    )
-        return blocked, expected - before
 
     # ------------------------------------------------------------------
     # Apply decisions

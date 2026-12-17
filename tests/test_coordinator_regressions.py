@@ -500,3 +500,383 @@ def test_a_sleeping_car_counts_for_nothing_with_an_export_sensor_only(monkeypatc
     for _ in range(3):
         house.cycle()
     assert house.coord.power_history[-1].excess_power == 0
+
+
+def _load(name: str, watts: float, priority: int, **extra) -> dict:
+    return {"appliance_name": name, "appliance_entity": f"switch.{name}", "nominal_power": watts,
+            "appliance_priority": priority, **extra}
+
+
+class _Loads(_House):
+    """Several appliances; the grid reading follows from what is switched on. Cheap tariff, cap 5000 W."""
+
+    def __init__(self, monkeypatch, *appliances: dict, on=(), states=None, data=None, price=0.05):
+        self.loads = {a["appliance_name"]: a for a in appliances}
+        all_states = {"sensor.pv": 0, "sensor.grid": 0, "sensor.export": 0}
+        for name in self.loads:
+            all_states[f"switch.{name}"] = "on" if name in on else "off"
+            all_states[f"number.{name}"] = 6
+        super().__init__(monkeypatch, appliances[0], {**all_states, **(states or {})}, data)
+        subs = self.coord.config_entry.subentries
+        subs.clear()
+        for name, appliance in self.loads.items():
+            subs[name] = MagicMock()
+            subs[name].data = appliance
+        self.coord._get_tariff_info = lambda: TariffInfo(price, 0.0, 0.1, 0.0)
+        self.drawn: dict[str, float] = {}  # real draw of a car that does not follow its setting
+
+    def is_on(self, name: str) -> bool:
+        return self.hass.states.get(f"switch.{name}").state == "on"
+
+    def watts(self, name: str) -> float:
+        a = self.loads[name]
+        if not self.is_on(name):
+            return 0.0
+        if name in self.drawn:
+            return self.drawn[name]
+        return self.value(f"number.{name}") * 230 * a.get("phases", 1) if a.get("dynamic_current") else a["nominal_power"]
+
+    def run(self, cycles: int, pv: float = 0, load: float = 0) -> list[float]:
+        """Net grid power (negative = import) as read in each cycle."""
+        seen = []
+        for _ in range(cycles):
+            net = pv - load - sum(map(self.watts, self.loads))
+            seen.append(net)
+            self.cycle(pv=pv, grid=net, export=max(net, 0))
+        return seen
+
+    def reason(self, name: str) -> str:
+        return next(d.reason for d in self.coord.control_decisions if d.appliance_id == name)
+
+    def switches(self, name: str) -> int:
+        return sum(c[2]["entity_id"] == f"switch.{name}" for c in self.hass.services.calls)
+
+
+GRID = {"allow_grid_supplement": True}
+
+
+def _car_load(name: str, priority: int, **extra) -> dict:
+    return {**_load(name, 3680, priority), "dynamic_current": True, "current_entity": f"number.{name}",
+            "min_current": 6, "max_current": 16, "current_step": 1, **extra}
+
+
+class TestImportCapWithSeveralLoads:
+    def test_a_pump_shared_with_a_blocked_load_still_runs(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 100, 5), _load("big", 4600, 2, requires_appliance="pump", **GRID),
+            _load("small", 1500, 3, requires_appliance="pump", **GRID))
+        house.run(40, load=1000)
+        assert (house.is_on("pump"), house.is_on("big"), house.is_on("small")) == (True, False, True)
+
+    def test_a_load_does_not_run_without_its_blocked_pump(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 2500, 3, **GRID), _load("heater", 800, 1, requires_appliance="pump", **GRID))
+        house.run(40, load=2300)
+        assert house.hass.services.calls == []
+        assert "import cap" in house.reason("heater")
+
+    def test_a_waiting_load_does_not_keep_its_pump_on(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 1400, 5), _load("heater", 1500, 1, requires_appliance="pump", **GRID),
+            on=("pump",))
+        assert house.run(40, load=4000)[-1] == -4000
+        assert house.switches("pump") == 1
+
+    def test_a_helper_does_not_start_for_a_waiting_load(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 100, 5, helper_only=True),
+            _load("heater", 4600, 1, requires_appliance="pump", **GRID))
+        house.run(20, load=1000)
+        assert house.hass.services.calls == []
+
+    @pytest.mark.parametrize("draw", [0.0, 500.0])
+    def test_a_car_that_draws_little_costs_no_other_load_its_power(self, monkeypatch, draw):
+        """Lowering its setting frees nothing: the car that does charge gives way by 1 A per 230 W."""
+        car = {"dynamic_current": True, "min_current": 6, "max_current": 16, "current_step": 1,
+               "cheap_grid_target_current": 16, **GRID}
+        house = _Loads(
+            monkeypatch, _load("one", 3680, 1, current_entity="number.one", **car),
+            _load("heater", 1000 - draw, 3, **GRID),
+            _load("two", 11040, 9, phases=3, current_entity="number.two", ev_charging_entity="sensor.two",
+                  actual_power_entity="sensor.power", **car),
+            on=("one", "heater", "two"),
+            states={"number.one": 16, "number.two": 16, "sensor.two": "charging" if draw else "stopped",
+                    "sensor.power": draw},
+        )
+        house.drawn["two"] = draw
+        house.run(10, load=200)
+        house.run(3, load=500)
+        assert house.is_on("one") and house.is_on("heater")
+        assert (house.value("number.one"), house.value("number.two")) == (15, 16)
+
+    @pytest.mark.parametrize("held_by", ["interval", "unavailable"])
+    def test_a_start_that_cannot_happen_reserves_nothing(self, monkeypatch, held_by):
+        house = _Loads(
+            monkeypatch, _load("heater", 3000, 1, restart_interval=3600, **GRID),
+            {**_load("car", 3680, 5, **GRID), "dynamic_current": True, "current_entity": "number.car",
+             "min_current": 6, "max_current": 16, "current_step": 1, "cheap_grid_target_current": 16},
+            on=("car",), states={"number.car": 16})
+        if held_by == "interval":
+            house.coord._last_state_change["heater"] = house.now
+        else:
+            house.set("switch.heater", "unavailable")
+        house.run(20, load=300)
+        assert house.value("number.car") == 16 and not house.is_on("heater")
+
+    @pytest.mark.parametrize("grid", [{}, GRID])
+    def test_the_cap_beats_an_unmet_minimum_runtime(self, monkeypatch, grid):
+        house = _Loads(
+            monkeypatch, _load("boiler", 2000, 5, min_daily_runtime=180, schedule_deadline="13:00", **grid),
+            on=("boiler",))
+        house.run(10, load=500)
+        assert house.is_on("boiler")
+        assert house.run(60, load=3200)[-1] == -3200
+        assert house.switches("boiler") == 1
+        assert "import cap" in house.reason("boiler")
+
+    def test_an_on_only_load_is_never_stopped(self, monkeypatch):
+        house = _Loads(monkeypatch, _load("washer", 2000, 5, on_only=True, **GRID), on=("washer",))
+        house.run(20, load=4000)
+        assert house.is_on("washer")
+
+    def test_the_lowest_priority_stops_also_when_it_runs_on_the_sun(self, monkeypatch):
+        car = {"dynamic_current": True, "min_current": 6, "max_current": 16, "current_step": 1}
+        house = _Loads(
+            monkeypatch, _load("first", 11040, 1, phases=3, current_entity="number.first", **car, **GRID),
+            _load("last", 3680, 8, current_entity="number.last", **car),
+            on=("first", "last"), data={"grid_import_cap_w": 2500})
+        house.run(20, pv=3000, load=200)
+        assert house.is_on("first") and not house.is_on("last")
+
+    @pytest.mark.parametrize("extra", [{}, {"load_power": "sensor.load"}])
+    def test_it_holds_without_an_import_sensor(self, monkeypatch, extra):
+        house = _Loads(
+            monkeypatch,
+            {**_load("car", 11040, 1, phases=3, **GRID), "dynamic_current": True, "current_entity": "number.car",
+             "min_current": 6, "max_current": 16, "current_step": 1, "cheap_grid_target_current": 16},
+            data={"import_export_power": None, "grid_export": "sensor.export", **extra})
+        for _ in range(20):
+            house.set("sensor.load", 500 + house.watts("car"))
+            house.run(1, load=500)
+        assert house.is_on("car") and house.value("number.car") == 6
+
+    def test_a_battery_that_may_cover_the_load_is_not_import(self, monkeypatch):
+        """Its power is not measured: the export sensor alone must not stop anything."""
+        house = _Loads(
+            monkeypatch, _load("boiler", 2000, 1, min_daily_runtime=600), on=("boiler",), states={"sensor.soc": 80},
+            data={"import_export_power": None, "grid_export": "sensor.export", "load_power": "sensor.load",
+                  "battery_soc": "sensor.soc"}, price=0.3)
+        house.set("sensor.load", 6000)
+        house.run(20)
+        assert house.is_on("boiler")
+
+    @pytest.mark.parametrize("measured", [True, False])
+    def test_the_battery_stopping_counts_before_a_start(self, monkeypatch, measured):
+        """A 3 kW house on the battery and a 2.5 kW load: on cheap power the battery stops, and 5.5 kW is too much."""
+        house = _Loads(
+            monkeypatch, _load("heater", 2500, 1, switch_interval=60, **GRID),
+            states={"number.limit": 5000, "sensor.battery": 0},
+            data={"battery_max_discharge_entity": "number.limit", "battery_max_discharge_default": 5000,
+                  **({"battery_power": "sensor.battery"} if measured else {})})
+        for _ in range(60):
+            battery = min(3000 + house.watts("heater"), house.value("number.limit"))
+            house.set("sensor.battery", -battery)
+            house.run(1, load=3000 - battery)
+        assert house.switches("heater") == (0 if measured else 2)
+
+    def test_a_start_lowers_cars_of_lower_priority_to_make_room(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("heater", 2500, 1, **GRID), _car_load("car", 5, cheap_grid_target_current=16, **GRID),
+            on=("car",), states={"number.car": 16})
+        assert min(house.run(20, load=500)) >= -5000
+        assert house.is_on("heater") and house.is_on("car")
+        assert house.value("number.car") == 8
+
+    def test_a_stop_held_by_its_interval_makes_no_room(self, monkeypatch):
+        """The boiler stays on for now: counting it as gone would start the heater into the cap."""
+        house = _Loads(
+            monkeypatch, _load("boiler", 2500, 5, requires_appliance="gone"),
+            _load("heater", 2500, 1, **GRID), on=("boiler",))
+        house.coord._last_state_change["boiler"] = house.now
+        assert min(house.run(8, load=500)) >= -5000
+        assert house.is_on("boiler") and not house.is_on("heater")
+
+    def test_a_manual_override_is_never_stopped(self, monkeypatch):
+        house = _Loads(monkeypatch, _load("boiler", 2000, 9), _load("heater", 1500, 1, **GRID), on=("boiler", "heater"))
+        house.coord.appliance_overrides = {"boiler": True}
+        house.run(5, load=2500)
+        assert house.is_on("boiler") and not house.is_on("heater")
+
+    def test_what_draws_nothing_is_not_stopped(self, monkeypatch):
+        idle = _load("idle", 2000, 9, actual_power_entity="sensor.idle", min_daily_runtime=600)
+        house = _Loads(monkeypatch, idle, _load("heater", 1500, 1, **GRID), on=("idle", "heater"),
+                       states={"sensor.idle": 0})
+        house.drawn["idle"] = 0.0
+        house.run(5, load=4000)
+        assert house.is_on("idle") and not house.is_on("heater")
+
+    def test_a_pump_stops_after_the_load_that_needs_it_and_no_other_load_does(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 1400, 9, **GRID), _load("heater", 1500, 5, requires_appliance="pump", **GRID),
+            _load("boiler", 1000, 1, **GRID), on=("pump", "heater", "boiler"))
+        house.run(1, load=500)
+        house.run(5, load=3500)
+        assert house.is_on("boiler") and not house.is_on("heater") and not house.is_on("pump")
+        assert house.switches("boiler") == 0
+
+    @pytest.mark.parametrize("cap", [0, 5000])
+    def test_a_pump_does_not_start_before_the_load_that_needs_it_can(self, monkeypatch, cap):
+        house = _Loads(
+            monkeypatch, _load("pump", 100, 9),
+            _load("heater", 1500, 5, requires_appliance="pump", restart_interval=600, **GRID),
+            data={"grid_import_cap_w": cap})
+        house.coord._last_state_change["heater"] = house.now
+        house.run(15)
+        assert not house.is_on("pump") and "cannot be switched on yet" in house.reason("heater")
+        house.run(6)
+        assert house.is_on("pump") and house.is_on("heater")
+
+    def test_a_start_counts_with_everything_it_needs(self, monkeypatch):
+        """Three loads of 1500 W, each needing the next one, and 1500 W for the house: one too many."""
+        house = _Loads(
+            monkeypatch, _load("a", 1500, 1, requires_appliance="b", **GRID),
+            _load("b", 1500, 2, requires_appliance="c", **GRID), _load("c", 1500, 3, **GRID))
+        assert min(house.run(20, load=1500)) == -4500
+        assert (house.is_on("a"), house.is_on("b"), house.is_on("c")) == (False, True, True)
+
+    def test_a_pump_stays_on_while_a_load_that_may_not_stop_needs_it(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 500, 9, **GRID),
+            _load("washer", 1500, 5, on_only=True, requires_appliance="pump", **GRID), on=("pump", "washer"))
+        house.run(10, load=4000)
+        assert house.switches("pump") == house.switches("washer") == 0
+
+    def test_a_sleeping_car_with_an_override_leaves_the_others_alone_and_wakes_under_the_cap(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _car_load("other", 1, cheap_grid_target_current=10, **GRID),
+            _car_load("car", 9, max_current=32, ev_charging_entity="sensor.charging", nominal_power=7360),
+            on=("other", "car"), states={"number.other": 10, "sensor.charging": "stopped"})
+        house.coord.appliance_overrides = {"car": True}
+        house.drawn["car"] = 0.0
+        house.run(6, load=1500)
+        assert house.value("number.other") == 10
+        assert house.value("number.car") == 6  # 1500 + 2300 + 32 A would be far over the cap
+
+    def test_a_deadline_load_stopped_by_the_cap_waits_for_its_interval(self, monkeypatch):
+        """A hob switching every minute: the deadline start skips the interval, but not after such a stop."""
+        house = _Loads(
+            monkeypatch, _load("boiler", 2000, 5, min_daily_runtime=180, schedule_deadline="13:00"),
+            on=("boiler",), price=0.3)
+        for minute in range(60):
+            house.run(2, load=1500 + 2000 * (minute % 2))
+        assert 2 <= house.switches("boiler") <= 60 / 5 * 2
+
+    def test_a_start_that_will_hold_the_battery_back_counts_what_it_gives(self, monkeypatch):
+        """Started for its deadline, the load runs on cheap grid power one cycle later, and the battery stops."""
+        house = _Loads(
+            monkeypatch,
+            _load("boiler", 2500, 1, min_daily_runtime=180, schedule_deadline="13:00", max_grid_power=500, **GRID),
+            states={"number.limit": 5000, "sensor.battery": 0},
+            data={"battery_max_discharge_entity": "number.limit", "battery_max_discharge_default": 5000,
+                  "battery_power": "sensor.battery"})
+        for _ in range(60):
+            battery = min(3000 + house.watts("boiler"), house.value("number.limit"))
+            house.set("sensor.battery", -battery)
+            house.run(1, load=3000 - battery)
+        assert house.switches("boiler") == 0
+
+    @pytest.mark.parametrize("battery", [False, True])
+    def test_sun_the_meter_does_not_show_is_room_for_a_start(self, monkeypatch, battery):
+        """No export sensor, or a battery that takes the surplus until a load needs it."""
+        house = _Loads(
+            monkeypatch, _load("heater", 4900, 1), price=0.3, states={"sensor.battery": 5000 if battery else 0},
+            data={"import_export_power": None, "load_power": "sensor.load",
+                  **({"grid_export": "sensor.export", "battery_power": "sensor.battery"} if battery else {})})
+        for _ in range(10):
+            house.set("sensor.load", 500 + house.watts("heater"))
+            house.cycle(pv=8000, export=0)
+        assert house.is_on("heater")
+
+    @pytest.mark.parametrize("sensors", [
+        {"battery_power": "sensor.battery"},
+        {"battery_soc": "sensor.soc", "battery_charge_power": "sensor.charge", "battery_discharge_power": "sensor.battery"},
+        {"battery_charge_power": "sensor.charge"},
+    ])
+    def test_a_missing_battery_reading_is_not_import(self, monkeypatch, sensors):
+        house = _Loads(
+            monkeypatch, _load("boiler", 2000, 1, min_daily_runtime=600), on=("boiler",), price=0.3,
+            states={"sensor.battery": "unavailable", "sensor.charge": 0, "sensor.soc": 80, "sensor.load": 6000},
+            data={"import_export_power": None, "grid_export": "sensor.export", "load_power": "sensor.load", **sensors})
+        for _ in range(5):
+            house.cycle(pv=0, export=0)
+        assert house.is_on("boiler")
+
+    def test_a_charger_that_goes_offline_is_not_import(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("boiler", 2000, 1, **GRID), _car_load("car", 5, phases=3), on=("boiler",),
+            states={"number.car": 16}, data={"import_export_power": None, "grid_export": "sensor.export"})
+        house.run(5, load=300)
+        house.set("switch.car", "unavailable")
+        house.run(5, load=300)
+        assert house.is_on("boiler")
+
+    def test_a_pump_started_for_a_running_load_counts_too(self, monkeypatch):
+        house = _Loads(monkeypatch, _load("pump", 2500, 5, **GRID), _load("heater", 1500, 1, requires_appliance="pump"),
+                       on=("heater",))
+        house.coord.appliance_overrides = {"heater": True}
+        assert min(house.run(20, load=2500)) >= -5000
+
+    def test_a_load_that_cannot_start_does_not_protect_its_pump(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _load("pump", 1500, 5, **GRID),
+            _load("heater", 1000, 1, requires_appliance="pump", restart_interval=3600, **GRID), on=("pump",))
+        house.coord._last_state_change["heater"] = house.now
+        house.run(4, load=1000)
+        assert house.run(20, load=4000)[2:] == [-4000] * 18
+
+    def test_a_load_waits_for_a_pump_that_is_unavailable(self, monkeypatch):
+        house = _Loads(monkeypatch, _load("pump", 100, 5), _load("heater", 1500, 1, requires_appliance="pump", **GRID),
+                       states={"switch.pump": "unavailable"})
+        house.run(30)
+        assert house.switches("heater") == 0
+
+    def test_a_switch_that_was_never_used_can_be_switched(self, monkeypatch):
+        """Its state is unknown until then, and Home Assistant does switch it."""
+        house = _Loads(monkeypatch, _load("heater", 3000, 1, **GRID), states={"switch.heater": "unknown"})
+        house.run(5, load=3000)
+        assert house.switches("heater") == 0 and "import cap" in house.reason("heater")
+        house.run(5, load=500)
+        assert house.is_on("heater")
+
+    def test_a_battery_limit_that_cannot_be_set_changes_nothing(self, monkeypatch):
+        house = _Loads(
+            monkeypatch, _car_load("car", 1, cheap_grid_target_current=16, **GRID), on=("car",),
+            states={"number.car": 16, "number.limit": "unavailable", "sensor.battery": -3000},
+            data={"battery_max_discharge_entity": "number.limit", "battery_power": "sensor.battery"})
+        house.run(10)
+        assert house.value("number.car") == 16
+
+    def test_a_slow_meter_stops_one_load_for_one_excess(self, monkeypatch):
+        house = _Loads(monkeypatch, *(_load(f"l{i}", 1000, i, switch_interval=60, **GRID) for i in (1, 2, 3)),
+                       on=("l1", "l2", "l3"))
+        house.run(5, load=1000)
+        for _ in range(2):
+            house.cycle(pv=0, grid=-5500)
+        assert [house.is_on(f"l{i}") for i in (1, 2, 3)] == [True, True, False]
+
+    def test_the_pv_drop_brake_does_not_start_a_car(self, monkeypatch):
+        house = _Loads(monkeypatch, _car_load("car", 1, restart_interval=3600, cheap_grid_target_current=10, **GRID))
+        house.coord._last_state_change["car"] = house.now
+        house.run(4, pv=5000, load=3000)
+        house.run(4, pv=500, load=3000)
+        assert house.switches("car") == 0
+
+
+def test_a_car_is_not_stopped_for_a_load_its_present_current_makes_no_room_for(monkeypatch):
+    """3000 W of sun, 800 W house: a 2500 W heater does not fit, whatever the car's maximum is."""
+    house = _Loads(
+        monkeypatch, _load("heater", 2500, 2),
+        {**_load("car", 3680, 5), "dynamic_current": True, "current_entity": "number.car", "min_current": 6,
+         "max_current": 16, "current_step": 1}, price=0.3)
+    house.run(240, pv=3000, load=800)
+    assert (house.switches("car"), house.switches("heater")) == (1, 0)

@@ -222,6 +222,52 @@ class TestDependencies:
         assert d["heat_pump"].action == Action.IDLE
         assert d["pump"].action == Action.IDLE
 
+    def test_it_stays_off_when_shed_cancels_the_start(self):
+        """A lower-priority load that may not stop leaves less power than the start was given."""
+        opt = _optimizer_for_tests()
+        heater, pump = _load("heater", 100, 1000.0, requires_appliance="pump"), _load("pump", 500, 100.0)
+        states = {"heater": _make_state(id="heater"), "pump": _make_state(id="pump")}
+        opt._state_by_id, opt._config_by_id = states, {"heater": heater, "pump": pump}
+        opt._reverse_deps, opt._allocated_power = {"pump": ["heater"]}, {"heater": 1100.0}
+        opt._pending_dep_decisions = {}
+        opt._start_dependency(heater)
+        decisions = [ControlDecision("heater", Action.ON, None, "start", False), opt._pending_dep_decisions["pump"]]
+        opt._shed(decisions, [heater, pump], states, -1000.0)
+        assert [d.action for d in decisions] != [Action.OFF, Action.ON]
+        assert decisions[1].action != Action.ON
+
+
+class TestPowerFreedByACar:
+    """Without a power sensor a car draws what its current is set to, not its maximum."""
+
+    CAR = replace(_car(priority=500), nominal_power=7360.0)
+
+    def _preempts(self, excess, amps, car=CAR, **state):
+        heater = _load("heater", 100, 1000.0)
+        on = replace(_make_state(id="car", is_on=True), current_amperage=amps, **state)
+        d = _cycle(excess, excess, [heater, car], [_make_state(id="heater"), on])
+        return d["heater"].action == Action.ON
+
+    def test_the_rise_already_given_to_it_is_free_again(self):
+        """9 A and 900 W left over: 2970 W without the car."""
+        assert self._preempts(900.0, 9.0)
+        heater = _load("heater", 100, 2700.0)
+        on = replace(_make_state(id="car", is_on=True), current_amperage=9.0)
+        d = _cycle(900.0, 900.0, [heater, self.CAR], [_make_state(id="heater"), on])
+        assert (d["heater"].action, d["car"].action) == (Action.ON, Action.OFF)
+
+    def test_a_sleeping_car_frees_nothing(self):
+        car = replace(self.CAR, ev_charging_entity="sensor.charging")
+        assert not self._preempts(500.0, 16.0, car, ev_charging=False)
+
+    def test_shed_counts_its_present_draw(self):
+        opt = _optimizer_for_tests()
+        opt._reverse_deps, opt._allocated_power = {}, {}
+        decisions = [ControlDecision("car", Action.ON, None, "on", False)]
+        left = opt._shed(decisions, [self.CAR], {"car": replace(_make_state(id="car", is_on=True), current_amperage=6.0)},
+                         -1000.0)
+        assert (decisions[0].action, left) == (Action.OFF, 380.0)
+
 
 def test_a_sleeping_car_is_not_shed_in_place_of_the_load_that_imports():
     car = replace(_car(priority=500), ev_connected_entity="binary_sensor.plug", actual_power_entity="sensor.car")
@@ -301,6 +347,34 @@ def test_the_dropout_limit_is_an_hour_also_when_the_clock_changes(monkeypatch, s
                 minutes = minute - 5
                 break
         assert minutes == 61
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_running_the_same_cycle_again_changes_nothing():
+    """The coordinator does so when a start does not fit under the import cap."""
+    opt = _optimizer_for_tests()
+    now, apps = NOW, [_load("pump", 100, 1000.0)]
+    for excess in (900.0, 400.0, 100.0):
+        now += timedelta(seconds=30)
+        reading = replace(_ps(excess), timestamp=now)
+        for _ in range(3):
+            opt._set_anchor(reading, apps, {"pump": _on("pump", 1000.0)})
+    assert opt._anchor.available == [1900.0, 1400.0, 1100.0]
+
+
+def test_a_car_that_just_started_is_not_taken_for_asleep_when_the_clock_goes_back(monkeypatch):
+    """A naive time difference would be an hour off, in the wrong direction."""
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    time.tzset()
+    try:
+        opt = _optimizer_for_tests()
+        car = replace(_car(), ev_connected_entity="sensor.ev", actual_power_entity="sensor.power")
+        started = datetime(2026, 10, 25, 2, 10)
+        state = replace(_on("car", 0.0), last_state_change=started)
+        opt._now = lambda tz=None: datetime(2026, 10, 25, 2, 5, fold=1)  # 55 minutes later
+        assert not opt._ev_is_charging(car, state)
     finally:
         monkeypatch.undo()
         time.tzset()

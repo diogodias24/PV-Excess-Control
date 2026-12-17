@@ -247,6 +247,8 @@ def _make_coordinator(
     coord._last_discharge_write = None
     coord._repeated_writes = {}
     coord._over_grid_cap = False
+    coord._cap_stopped = set()
+    coord._cap_stop = None
     coord._cap_limited = set()
     coord._activations_today = {}
     coord._needed_by_others = set()

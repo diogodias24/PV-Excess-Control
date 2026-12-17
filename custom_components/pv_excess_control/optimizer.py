@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import math
 import statistics
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
@@ -141,6 +141,7 @@ class Optimizer:
         # left of a higher average is not there, so later starts see both views.
         self._cap_starts_at_instant: bool = False
         self._min_battery_soc: float | None = None
+        self._blocked_starts: Mapping[str, str] = {}
         # Power each appliance's ALLOCATE decision reserved this cycle; PREEMPT
         # refunds exactly this when it defers a start that is not running yet.
         self._allocated_power: dict[str, float] = {}
@@ -161,6 +162,7 @@ class Optimizer:
         auto_grid_charge_engaged: bool = False,
         battery_soc_configured: bool = False,
         controller_interval: float | None = DEFAULT_CONTROLLER_INTERVAL,
+        blocked_starts: Mapping[str, str] | None = None,
     ) -> OptimizerResult:
         """Run the optimization cycle and return decisions.
 
@@ -177,8 +179,14 @@ class Optimizer:
         ``controller_interval`` is the seconds between two ``power_history``
         entries (the coordinator's update_interval); it converts the
         averaging windows, configured in seconds, to history entries.
+
+        ``blocked_starts`` (appliance id -> reason) may not be started this
+        cycle. The coordinator runs a cycle again with it when a start does
+        not fit under the grid import cap, so that dependencies, preemption
+        and the battery limit follow from what really happens.
         """
         self._plan_influence = plan_influence
+        self._blocked_starts = blocked_starts or {}
         self._grid_supplement_count = 0
         self._battery_soc = power_state.battery_soc
         self._battery_soc_configured = battery_soc_configured
@@ -505,7 +513,10 @@ class Optimizer:
         draws = {a.id: self._draw(a, state_by_id[a.id]) for a in appliances if a.id in state_by_id}
         available = reading.excess_power + sum(watts for _, watts, _ in draws.values())
         same_set = self._anchor is not None and self._anchor.draws.keys() == draws.keys()
-        earlier = self._anchor.available[-2:] if same_set else []
+        earlier = self._anchor.available if same_set else []
+        if same_set and self._anchor.timestamp == reading.timestamp:
+            earlier = earlier[:-1]  # the same cycle run again
+        earlier = earlier[-2:]
         self._anchor = _Anchor(reading.timestamp, [*earlier, available], draws)
 
     def _continue_without_reading(
@@ -1015,6 +1026,18 @@ class Optimizer:
                     ),
                     0.0,
                 )
+
+        if appliance.id in self._blocked_starts and not state.is_on:
+            return (
+                ControlDecision(
+                    appliance_id=appliance.id,
+                    action=Action.IDLE,
+                    target_current=None,
+                    reason=self._blocked_starts[appliance.id],
+                    overrides_plan=False,
+                ),
+                0.0,
+            )
 
         # Battery SoC start gate: don't start this appliance until the home
         # battery has at least this charge level. Only blocks OFF→ON — a
@@ -2298,12 +2321,15 @@ class Optimizer:
                         continue
                     # Calculate freed power. With a power sensor, 0 W means a
                     # satisfied thermostat or no reading: count on nothing.
-                    if state.current_power > 0:
-                        freed = state.current_power
-                    elif app.actual_power_entity:
+                    # Without one, a car draws what its current is set to.
+                    if state.current_power <= 0 and app.actual_power_entity:
                         continue
-                    else:
-                        freed = app.nominal_power
+                    if self._asleep(app, state):
+                        continue
+                    # ALLOCATE already booked the change of its current
+                    freed = self._draw(app, state)[1] + self._allocated_power.get(app.id, 0.0)
+                    if freed <= 0:
+                        continue
                 else:
                     # A start decided this cycle: refund what ALLOCATE reserved.
                     # A start that brings its (off) dependency along is not
@@ -2610,6 +2636,8 @@ class Optimizer:
                 freed_power = self._allocated_power.get(app_id, appliance.nominal_power)
             elif asleep(appliance):
                 freed_power = max(state.current_power, 0.0)
+            elif state is not None and appliance.dynamic_current:
+                freed_power = self._draw(appliance, state)[1]
             else:
                 freed_power = (state.current_power if state and state.current_power > 0
                                else appliance.nominal_power)

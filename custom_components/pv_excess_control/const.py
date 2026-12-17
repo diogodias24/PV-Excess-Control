@@ -275,6 +275,9 @@ DEFAULT_PV_DROP_THRESHOLD_W = 2000  # watts; reduce EV current if PV drops by th
 SAFETY_BRAKE_PV_DROP_MIN_SAMPLES = 2
 # Share of the grid import cap left free when a current is raised towards it
 GRID_CAP_RAISE_MARGIN = 0.05
+# After a stop at the grid import cap, wait this long for a new meter reading
+# before the next one: a slow meter still shows the old import.
+GRID_CAP_SETTLE_S = 60
 # A device may show the old value this long after a write (cloud polling)
 READBACK_GRACE_S = 300
 
